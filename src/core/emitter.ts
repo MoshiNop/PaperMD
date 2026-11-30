@@ -125,6 +125,7 @@ export interface InternalEmitContext extends EmitterContextLike {
   ir: IrDocument;
   page?: PageSetupOptions;
   imageStore: Map<string, MarkdownImageItem | null>;
+  diagramStore: Map<string, MarkdownImageItem | null>;
   listCounter: number;
   customBlockRenderers: Map<
     string,
@@ -698,6 +699,58 @@ function emitBlocks(
         break;
       }
 
+      case 'diagram': {
+        const rendered = ctx.diagramStore.get(block.id);
+        if (rendered && rendered.type) {
+          const { maxWidthPx, maxHeightPx } = getUsablePageDimensions(ctx.theme, ctx.page);
+          const finalSize = scaleImageToFit(
+            rendered.width,
+            rendered.height,
+            'auto',
+            false,
+            maxWidthPx,
+            Math.round(maxHeightPx * 0.85),
+          );
+          out.push(
+            new Paragraph({
+              alignment: mapAlignment(ctx.theme.imageHorizontalAlign) ?? AlignmentType.CENTER,
+              spacing: { before: 120, after: 160 },
+              children: [
+                new ImageRun({
+                  type: rendered.type,
+                  data: rendered.data,
+                  transformation: {
+                    width: Math.max(1, finalSize.width),
+                    height: Math.max(1, finalSize.height),
+                  },
+                  altText: {
+                    title: `${block.format} diagram`,
+                    description: `Rendered ${block.format} diagram`,
+                    name: block.id,
+                  },
+                }),
+              ],
+            }),
+          );
+        } else {
+          // Graceful fallback: preserve diagram source in a styled monospaced code block
+          const runs = buildCodeRuns(
+            block.value,
+            block.format === 'graphviz' ? 'dot' : block.format,
+            ctx.theme,
+            ctx.options.codeHighlight,
+            false,
+          );
+          out.push(
+            new Paragraph({
+              style: classes.Code,
+              children: runs,
+            }),
+          );
+        }
+        break;
+      }
+
       case 'mathBlock': {
         const mathNode = renderMathToDocx(block.value, true, ctx.options.math, ctx.warn);
         out.push(
@@ -1053,6 +1106,7 @@ export function emitDocumentFromIr(
   customBlockRenderers: InternalEmitContext['customBlockRenderers'],
   customInlineRenderers: InternalEmitContext['customInlineRenderers'],
   docOverrides?: Omit<IPropertiesOptions, 'sections'>,
+  diagramStore: Map<string, MarkdownImageItem | null> = new Map(),
 ): Document {
   // Merge frontmatter overrides with explicit options (explicit options take precedence)
   const effectivePreset = options.preset ?? ir.frontmatter.preset ?? 'default';
@@ -1096,6 +1150,7 @@ export function emitDocumentFromIr(
     theme: effectiveTheme,
     page: effectivePage,
     imageStore,
+    diagramStore,
     listCounter: 0,
     customBlockRenderers,
     customInlineRenderers,

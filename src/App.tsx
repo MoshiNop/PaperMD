@@ -1,18 +1,54 @@
 import {
+  AlertTriangle,
+  Bold,
+  Code,
   Download,
   FileCode2,
+  Heading2,
+  ImagePlus,
+  Italic,
+  Link2,
   Moon,
+  SeparatorHorizontal,
+  Sigma,
   SlidersHorizontal,
   Sun,
+  Table2,
   Upload,
+  Workflow,
+  X,
 } from 'lucide-react';
-import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { ConfigModal } from './components/ConfigModal';
 import { DocxPreviewPane } from './components/DocxPreviewPane';
 import { InspectorSidebar } from './components/InspectorSidebar';
-import { MarkdownDocx } from './core/entry-browser';
-import type { MarkdownDocxOptions, PaperMdWarning } from './core/types';
+import {
+  browserImageResolver,
+  decodeBlobToImageItem,
+  MarkdownDocx,
+} from './core/entry-browser';
+import type {
+  ImageResolver,
+  MarkdownDocxOptions,
+  MarkdownImageItem,
+  PaperMdWarning,
+} from './core/types';
 import { PLAYGROUND_SAMPLES } from './data/samples';
+import {
+  extractMathExpressionsFromIr,
+  type PreviewMathExpression,
+} from './utils/previewMath';
 
 type MobileView = 'editor' | 'preview' | 'settings';
 
@@ -41,6 +77,11 @@ function PaperMdLogo() {
   );
 }
 
+function slugifyAssetName(name: string): string {
+  const base = name.replace(/\.[^.]+$/, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return base || 'image';
+}
+
 export default function App() {
   const initialSample = PLAYGROUND_SAMPLES[0];
 
@@ -55,18 +96,45 @@ export default function App() {
   });
 
   const [docxBytes, setDocxBytes] = useState<Uint8Array | null>(null);
+  const [mathExpressions, setMathExpressions] = useState<PreviewMathExpression[]>([]);
   const [warnings, setWarnings] = useState<PaperMdWarning[]>([]);
+  const [showWarnings, setShowWarnings] = useState(false);
   const [convertError, setConvertError] = useState<string | null>(null);
   const [isRendering, setIsRendering] = useState(false);
 
   const [zoom, setZoom] = useState(85);
-  const [showInspector, setShowInspector] = useState(true);
+  // Minimized by default on full window for maximum editor + preview room
+  const [showInspector, setShowInspector] = useState(false);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [mobileView, setMobileView] = useState<MobileView>('editor');
   const [isDragOver, setIsDragOver] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
 
+  // Adjustable split pane ratio (percentage for Markdown editor on lg+)
+  const [splitRatio, setSplitRatio] = useState(50);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
+
+  // Local uploaded/pasted/dropped image assets (asset:// URI → decoded MarkdownImageItem)
+  const imageAssetsRef = useRef<Map<string, MarkdownImageItem>>(new Map());
+  const assetCounterRef = useRef(0);
+  const [assetVersion, setAssetVersion] = useState(0);
+
   const renderSeqRef = useRef(0);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+
+  // Track desktop breakpoint so inline flexBasis only applies on lg+ split view
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   // Sync Tailwind v4 dark class on <html>
   useEffect(() => {
@@ -74,6 +142,25 @@ export default function App() {
     if (darkMode) root.classList.add('dark');
     else root.classList.remove('dark');
   }, [darkMode]);
+
+  // Combined image resolver: resolves local asset:// attachments first, then browserImageResolver (direct CORS + /api/image-proxy)
+  const playgroundImageResolver = useMemo<ImageResolver>(
+    () => ({
+      async resolve(src, alt, title, ctx) {
+        if (src.startsWith('asset://')) {
+          const local = imageAssetsRef.current.get(src);
+          if (local) return local;
+          ctx.warn?.({
+            code: 'MISSING_IMAGE',
+            message: `Local image attachment "${src}" was not found`,
+          });
+          return null;
+        }
+        return browserImageResolver.resolve(src, alt, title, ctx);
+      },
+    }),
+    [],
+  );
 
   // Debounced client-side Markdown → DOCX compilation
   useEffect(() => {
@@ -85,11 +172,16 @@ export default function App() {
         const converter = new MarkdownDocx(markdown, {
           ...options,
           deterministic: false,
+          imageResolver: playgroundImageResolver,
         });
         const bytes = await converter.toUint8Array();
         if (seq !== renderSeqRef.current) return;
+        setMathExpressions(extractMathExpressionsFromIr(converter.ir, options.ignoreFootnote));
         setDocxBytes(bytes);
         setWarnings([...converter.warnings]);
+        if (converter.warnings.length === 0) {
+          setShowWarnings(false);
+        }
         setConvertError(null);
       } catch (err) {
         if (seq !== renderSeqRef.current) return;
@@ -102,7 +194,71 @@ export default function App() {
     }, 180);
 
     return () => clearTimeout(timer);
-  }, [markdown, options]);
+  }, [markdown, options, assetVersion, playgroundImageResolver]);
+
+  // Split divider pointer drag handling
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = ((e.clientX - rect.left) / rect.width) * 100;
+      setSplitRatio(Math.min(75, Math.max(25, pct)));
+    };
+
+    const handlePointerUp = () => {
+      setIsDraggingSplit(false);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [isDraggingSplit]);
+
+  const handleDownloadDocx = useCallback(async () => {
+    let bytes = docxBytes;
+    if (!bytes) {
+      const converter = new MarkdownDocx(markdown, {
+        ...options,
+        imageResolver: playgroundImageResolver,
+      });
+      bytes = await converter.toUint8Array();
+    }
+    const blob = new Blob([bytes as BlobPart], {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${fileName.replace(/\.docx$/i, '').trim() || 'papermd-document'}.docx`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [docxBytes, fileName, markdown, options, playgroundImageResolver]);
+
+  // Ctrl/Cmd + S shortcut downloads the .docx
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleDownloadDocx();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleDownloadDocx]);
 
   const stats = useMemo(() => {
     const trimmed = markdown.trim();
@@ -125,22 +281,44 @@ export default function App() {
     });
   };
 
-  const handleDownloadDocx = async () => {
-    let bytes = docxBytes;
-    if (!bytes) {
-      const converter = new MarkdownDocx(markdown, options);
-      bytes = await converter.toUint8Array();
-    }
-    const blob = new Blob([bytes as BlobPart], {
-      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${fileName.replace(/\.docx$/i, '') || 'document'}.docx`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+  // Insert or wrap text at the current textarea selection/caret
+  const insertAtCursor = useCallback(
+    (prefix: string, suffix = '', placeholder = '') => {
+      const el = textareaRef.current;
+      if (!el) {
+        setMarkdown((prev) => `${prev}${prefix}${placeholder}${suffix}`);
+        return;
+      }
+      const start = el.selectionStart ?? markdown.length;
+      const end = el.selectionEnd ?? markdown.length;
+      const selected = markdown.slice(start, end) || placeholder;
+      const nextValue = `${markdown.slice(0, start)}${prefix}${selected}${suffix}${markdown.slice(end)}`;
+      setMarkdown(nextValue);
+
+      requestAnimationFrame(() => {
+        el.focus();
+        const selStart = start + prefix.length;
+        el.setSelectionRange(selStart, selStart + selected.length);
+      });
+    },
+    [markdown],
+  );
+
+  // Decode a local image File/Blob, store it as asset://, and insert Markdown image syntax at caret
+  const embedLocalImageFile = useCallback(
+    async (file: File) => {
+      const decoded = await decodeBlobToImageItem(file, file.name, file.type);
+      if (!decoded) return;
+      const id = ++assetCounterRef.current;
+      const slug = slugifyAssetName(file.name);
+      const uri = `asset://${slug}-${id}.${decoded.type}`;
+      imageAssetsRef.current.set(uri, decoded);
+      setAssetVersion((v) => v + 1);
+      const altText = file.name.replace(/\.[^.]+$/, '') || `Image ${id}`;
+      insertAtCursor(`\n![${altText}](${uri})\n`);
+    },
+    [insertAtCursor],
+  );
 
   const loadMarkdownFile = async (file: File) => {
     const text = await file.text();
@@ -155,12 +333,63 @@ export default function App() {
     e.target.value = '';
   };
 
+  const handleImageInputChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    for (const file of files) {
+      await embedLocalImageFile(file);
+    }
+    e.target.value = '';
+  };
+
   const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file && /\.(md|markdown|txt)$/i.test(file.name)) {
-      await loadMarkdownFile(file);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length === 0) return;
+
+    const mdFile = files.find((f) => /\.(md|markdown|txt)$/i.test(f.name));
+    if (mdFile) {
+      await loadMarkdownFile(mdFile);
+      return;
+    }
+
+    const imageFiles = files.filter(
+      (f) => f.type.startsWith('image/') || /\.(png|jpe?g|gif|bmp|webp|svg)$/i.test(f.name),
+    );
+    for (const imgFile of imageFiles) {
+      await embedLocalImageFile(imgFile);
+    }
+  };
+
+  const handlePaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageItems = items.filter((it) => it.kind === 'file' && it.type.startsWith('image/'));
+    if (imageItems.length === 0) return;
+
+    e.preventDefault();
+    for (const item of imageItems) {
+      const file = item.getAsFile();
+      if (file) {
+        await embedLocalImageFile(file);
+      }
+    }
+  };
+
+  const handleDividerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingSplit(true);
+  };
+
+  const handleDividerKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setSplitRatio((r) => Math.max(25, r - 2));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setSplitRatio((r) => Math.min(75, r + 2));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setSplitRatio(50);
     }
   };
 
@@ -186,7 +415,7 @@ export default function App() {
               key={sample.id}
               type="button"
               onClick={() => handleSampleSelect(sample.id)}
-              className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
+              className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 cursor-pointer ${
                 selectedSampleId === sample.id
                   ? 'border-blue-700 dark:border-blue-500 text-slate-950 dark:text-white'
                   : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -204,7 +433,7 @@ export default function App() {
             onClick={() => setShowConfigModal(true)}
             aria-label="Open Config JSON"
             title="Config JSON"
-            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <FileCode2 className="w-3.5 h-3.5" aria-hidden="true" />
             Config JSON
@@ -213,12 +442,17 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowInspector((v) => !v)}
-            aria-label={showInspector ? 'Hide formatting panel' : 'Show formatting panel'}
+            aria-label={showInspector ? 'Hide settings panel' : 'Show settings panel'}
             aria-pressed={showInspector}
-            title="Toggle formatting panel"
-            className="hidden lg:inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+            title="Toggle settings panel"
+            className={`hidden lg:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              showInspector
+                ? 'border-blue-600 bg-blue-50 text-blue-800 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-200'
+                : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
           >
-            <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
+            <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+            Settings
           </button>
 
           <button
@@ -226,7 +460,7 @@ export default function App() {
             onClick={() => setDarkMode((d) => !d)}
             aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
             title={darkMode ? 'Light mode' : 'Dark mode'}
-            className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+            className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
           >
             {darkMode ? (
               <Sun className="w-4 h-4" aria-hidden="true" />
@@ -238,6 +472,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleDownloadDocx}
+            title="Download .docx (Ctrl/Cmd + S)"
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 hover:bg-blue-800 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
@@ -292,94 +527,328 @@ export default function App() {
         </select>
       </div>
 
-      {/* Main Split Workspace */}
+      {/* Main Workspace: Adjustable Split Panes + Collapsible Right Inspector */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Pane: Markdown Editor */}
-        <section
-          aria-label="Markdown editor"
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragOver(true);
-          }}
-          onDragLeave={() => setIsDragOver(false)}
-          onDrop={handleDrop}
-          className={`flex-col min-w-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 relative ${
-            mobileView === 'editor' ? 'flex flex-1' : 'hidden lg:flex lg:flex-1'
+        {/* Adjustable Split Container for Markdown Editor & DOCX Preview */}
+        <div
+          ref={splitContainerRef}
+          className={`flex-1 min-w-0 min-h-0 flex overflow-hidden ${
+            mobileView === 'settings' ? 'hidden lg:flex' : 'flex'
           }`}
         >
-          {/* Editor Toolbar */}
-          <div className="flex items-center justify-between gap-3 px-4 h-11 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0">
-            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 truncate">
-              <span className="font-medium text-slate-900 dark:text-slate-100">Markdown</span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">{stats.words.toLocaleString()} words</span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">{stats.lines.toLocaleString()} lines</span>
-              {warnings.length > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-amber-700 dark:text-amber-400 font-medium tabular-nums">
-                    {warnings.length} warning{warnings.length > 1 ? 's' : ''}
-                  </span>
-                </>
+          {/* Left Pane: Markdown Editor */}
+          <section
+            aria-label="Markdown editor"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragOver(true);
+            }}
+            onDragLeave={() => setIsDragOver(false)}
+            onDrop={handleDrop}
+            style={
+              isDesktop
+                ? { flexBasis: `${splitRatio}%`, flexGrow: 0, flexShrink: 0 }
+                : undefined
+            }
+            className={`flex-col min-w-0 bg-white dark:bg-slate-950 relative ${
+              mobileView === 'editor' ? 'flex flex-1 lg:flex-none' : 'hidden lg:flex'
+            }`}
+          >
+            {/* Editor Header Bar */}
+            <div className="flex items-center justify-between gap-2 px-4 h-11 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 relative">
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
+                <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                  Markdown
+                </span>
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                  ·
+                </span>
+                <span className="tabular-nums whitespace-nowrap">
+                  {stats.words.toLocaleString()} words
+                </span>
+                <span
+                  aria-hidden="true"
+                  className="hidden sm:inline text-slate-300 dark:text-slate-700"
+                >
+                  ·
+                </span>
+                <span className="hidden sm:inline tabular-nums whitespace-nowrap">
+                  {stats.lines.toLocaleString()} lines
+                </span>
+                {warnings.length > 0 && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                      ·
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowWarnings((w) => !w)}
+                      aria-expanded={showWarnings}
+                      className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 hover:underline font-medium tabular-nums whitespace-nowrap cursor-pointer"
+                    >
+                      <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                      {warnings.length} warning{warnings.length > 1 ? 's' : ''}
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="hidden xl:flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-0.5 text-xs">
+                  <input
+                    type="text"
+                    aria-label="Export filename"
+                    value={fileName}
+                    onChange={(e) => setFileName(e.target.value)}
+                    className="w-36 bg-transparent text-slate-700 dark:text-slate-200 focus:outline-none truncate"
+                  />
+                  <span className="text-slate-400 dark:text-slate-500 select-none">.docx</span>
+                </div>
+
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors whitespace-nowrap">
+                  <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                  Open .md
+                  <input
+                    type="file"
+                    accept=".md,.markdown,.txt"
+                    onChange={handleFileInputChange}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+
+              {/* Expandable Warnings Popover */}
+              {showWarnings && warnings.length > 0 && (
+                <div
+                  role="region"
+                  aria-label="Conversion warnings"
+                  className="absolute left-3 right-3 top-12 z-20 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-slate-900 shadow-lg p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-100 dark:border-slate-800">
+                    <span className="font-semibold text-amber-800 dark:text-amber-300">
+                      Conversion Warnings ({warnings.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowWarnings(false)}
+                      aria-label="Close warnings"
+                      className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <ul className="space-y-1.5 max-h-44 overflow-y-auto">
+                    {warnings.map((w, idx) => (
+                      <li
+                        key={`${w.code}-${idx}`}
+                        className="text-slate-700 dark:text-slate-300 leading-relaxed"
+                      >
+                        <span className="font-mono text-[11px] text-amber-700 dark:text-amber-400 mr-1.5">
+                          [{w.code}]
+                        </span>
+                        <span>{w.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <label className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors whitespace-nowrap">
-                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                Open .md
-                <input
-                  type="file"
-                  accept=".md,.markdown,.txt"
-                  onChange={handleFileInputChange}
-                  className="sr-only"
-                />
-              </label>
+            {/* Compact Formatting & Insert Toolbar */}
+            <div
+              role="toolbar"
+              aria-label="Markdown formatting tools"
+              className="flex items-center gap-0.5 px-3 py-1.5 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-900/50 overflow-x-auto shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => insertAtCursor('\n## ', '\n', 'Heading')}
+                title="Insert Heading"
+                aria-label="Insert Heading"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Heading2 className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertAtCursor('**', '**', 'bold text')}
+                title="Bold"
+                aria-label="Bold"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Bold className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertAtCursor('*', '*', 'italic text')}
+                title="Italic"
+                aria-label="Italic"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Italic className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertAtCursor('`', '`', 'code')}
+                title="Inline Code"
+                aria-label="Inline Code"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Code className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <span className="h-3.5 w-px bg-slate-200 dark:bg-slate-700 mx-1" aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => insertAtCursor('[', '](https://example.com)', 'link text')}
+                title="Insert Link"
+                aria-label="Insert Link"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => imageInputRef.current?.click()}
+                title="Embed local image (PNG, JPG, WebP, GIF, SVG)"
+                aria-label="Embed local image"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Image</span>
+              </button>
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/gif,image/bmp,image/webp,image/svg+xml"
+                multiple
+                tabIndex={-1}
+                aria-hidden="true"
+                onChange={handleImageInputChange}
+                className="sr-only"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  insertAtCursor(
+                    '\n| Column A | Column B |\n| :--- | :--- |\n| Value 1 | Value 2 |\n',
+                  )
+                }
+                title="Insert Table"
+                aria-label="Insert Table"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Table2 className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertAtCursor('\n$$\n', '\n$$\n', 'E = mc^2')}
+                title="Insert Math Equation"
+                aria-label="Insert Math Equation"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Sigma className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  insertAtCursor(
+                    '\n```mermaid\nflowchart LR\n  A[Markdown] --> B[Diagram Engine]\n  B --> C[DOCX Image]\n```\n',
+                  )
+                }
+                title="Insert Mermaid Diagram"
+                aria-label="Insert Mermaid Diagram"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <Workflow className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertAtCursor('\n<!-- pagebreak -->\n')}
+                title="Insert Page Break"
+                aria-label="Insert Page Break"
+                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <SeparatorHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
             </div>
+
+            <textarea
+              ref={textareaRef}
+              aria-label="Markdown source input"
+              value={markdown}
+              onChange={(e) => setMarkdown(e.target.value)}
+              onPaste={handlePaste}
+              spellCheck={false}
+              placeholder="Write or paste Markdown here, drop a .md file, or paste/drop images..."
+              className="editor-mono flex-1 w-full p-5 bg-white dark:bg-slate-950 text-[13px] leading-6 text-slate-800 dark:text-slate-200 focus:outline-none resize-none"
+            />
+
+            {isDragOver && (
+              <div className="absolute inset-0 z-10 bg-blue-50/90 dark:bg-blue-950/85 border-2 border-dashed border-blue-600 flex items-center justify-center pointer-events-none">
+                <p className="text-sm font-semibold text-blue-800 dark:text-blue-200">
+                  Drop Markdown (.md) or Image files here
+                </p>
+              </div>
+            )}
+          </section>
+
+          {/* Draggable Vertical Split Divider (Desktop lg+) */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize Markdown and DOCX panes"
+            aria-valuemin={25}
+            aria-valuemax={75}
+            aria-valuenow={Math.round(splitRatio)}
+            tabIndex={0}
+            title="Drag to resize panes · Double-click to reset 50/50"
+            onPointerDown={handleDividerPointerDown}
+            onDoubleClick={() => setSplitRatio(50)}
+            onKeyDown={handleDividerKeyDown}
+            className={`hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center group transition-colors select-none focus:outline-none focus-visible:bg-blue-600 ${
+              isDraggingSplit
+                ? 'bg-blue-600'
+                : 'bg-slate-200 dark:bg-slate-800 hover:bg-blue-500/80 dark:hover:bg-blue-500/80'
+            }`}
+          >
+            <div
+              className={`h-8 w-0.5 rounded-full transition-colors ${
+                isDraggingSplit
+                  ? 'bg-white'
+                  : 'bg-slate-400 dark:bg-slate-600 group-hover:bg-white'
+              }`}
+            />
           </div>
 
-          <textarea
-            aria-label="Markdown source input"
-            value={markdown}
-            onChange={(e) => setMarkdown(e.target.value)}
-            spellCheck={false}
-            placeholder="Write or paste Markdown here, or drop a .md file..."
-            className="editor-mono flex-1 w-full p-5 bg-white dark:bg-slate-950 text-[13px] leading-6 text-slate-800 dark:text-slate-200 focus:outline-none resize-none"
-          />
+          {/* Center/Right Pane: Live DOCX Preview */}
+          <section
+            aria-label="Live DOCX preview"
+            className={`flex-col min-w-0 flex-1 ${
+              mobileView === 'preview' ? 'flex' : 'hidden lg:flex'
+            }`}
+          >
+            <DocxPreviewPane
+              docxBytes={docxBytes}
+              mathExpressions={mathExpressions}
+              mathEngine={options.math?.engine ?? 'katex'}
+              libreOfficeCompat={!!options.math?.libreOfficeCompat}
+              katexOptions={options.math?.katexOptions}
+              isRendering={isRendering}
+              error={convertError}
+              zoom={zoom}
+              onZoomChange={setZoom}
+              isResizing={isDraggingSplit}
+            />
+          </section>
+        </div>
 
-          {isDragOver && (
-            <div className="absolute inset-0 z-10 bg-blue-50/90 dark:bg-blue-950/85 border-2 border-dashed border-blue-600 flex items-center justify-center pointer-events-none">
-              <p className="text-sm font-semibold text-blue-800 dark:text-blue-200">
-                Drop Markdown file to load into PaperMD
-              </p>
-            </div>
-          )}
-        </section>
-
-        {/* Center/Right Pane: Live DOCX Preview */}
-        <section
-          aria-label="Live DOCX preview"
-          className={`flex-col min-w-0 ${
-            mobileView === 'preview' ? 'flex flex-1' : 'hidden lg:flex lg:flex-1'
-          }`}
-        >
-          <DocxPreviewPane
-            docxBytes={docxBytes}
-            isRendering={isRendering}
-            error={convertError}
-            zoom={zoom}
-            onZoomChange={setZoom}
-          />
-        </section>
-
-        {/* Right Inspector Sidebar */}
+        {/* Collapsible Right Inspector Sidebar */}
         <div
           className={`${
             mobileView === 'settings'
-              ? 'block w-full lg:w-[300px] shrink-0'
+              ? 'block w-full lg:w-[304px] shrink-0'
               : showInspector
-                ? 'hidden lg:block lg:w-[300px] shrink-0'
+                ? 'hidden lg:block lg:w-[304px] shrink-0'
                 : 'hidden'
           }`}
         >

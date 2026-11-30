@@ -373,67 +373,204 @@ export function InspectorSidebar({
               </div>
             </section>
 
-            {/* Headers, Footers & TOC */}
+            {/* Headers & Footers */}
+            <section className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+              <h2 className="font-semibold text-slate-900 dark:text-slate-100">
+                Headers &amp; Footers
+              </h2>
+
+              {/* Header toggle */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-700 dark:text-slate-300 font-medium">
+                    Document header
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Enable document header"
+                    aria-checked={!!options.page?.header}
+                    onClick={() =>
+                      updatePage({
+                        header: options.page?.header
+                          ? undefined
+                          : { center: 'Document Header' },
+                      })
+                    }
+                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                      options.page?.header
+                        ? 'bg-blue-700 dark:bg-blue-600'
+                        : 'bg-slate-200 dark:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                        options.page?.header ? 'translate-x-4' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {options.page?.header && (
+                  <div className="pl-2.5 border-l-2 border-slate-200 dark:border-slate-700 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block space-y-1">
+                        <span className="text-slate-500 dark:text-slate-400">Left</span>
+                        <input
+                          type="text"
+                          placeholder="Optional"
+                          value={options.page.header.left ?? ''}
+                          onChange={(e) =>
+                            updatePage({
+                              header: {
+                                ...options.page?.header,
+                                left: e.target.value || undefined,
+                              },
+                            })
+                          }
+                          className="w-full px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-slate-500 dark:text-slate-400">Right</span>
+                        <input
+                          type="text"
+                          placeholder="Optional"
+                          value={options.page.header.right ?? ''}
+                          onChange={(e) =>
+                            updatePage({
+                              header: {
+                                ...options.page?.header,
+                                right: e.target.value || undefined,
+                              },
+                            })
+                          }
+                          className="w-full px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                        />
+                      </label>
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-slate-500 dark:text-slate-400">Center</span>
+                      <input
+                        type="text"
+                        placeholder="Header text"
+                        value={options.page.header.center ?? ''}
+                        onChange={(e) =>
+                          updatePage({
+                            header: {
+                              ...options.page?.header,
+                              center: e.target.value || undefined,
+                            },
+                          })
+                        }
+                        className="w-full px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {/* Footer toggle */}
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-700 dark:text-slate-300 font-medium">
+                    Document footer
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Enable document footer"
+                    aria-checked={!!options.page?.footer}
+                    onClick={() =>
+                      updatePage({
+                        footer: options.page?.footer
+                          ? undefined
+                          : { pageNumbers: 'x-of-y' },
+                      })
+                    }
+                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                      options.page?.footer
+                        ? 'bg-blue-700 dark:bg-blue-600'
+                        : 'bg-slate-200 dark:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                        options.page?.footer ? 'translate-x-4' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {options.page?.footer && (
+                  <div className="pl-2.5 border-l-2 border-slate-200 dark:border-slate-700 space-y-2">
+                    <label className="block space-y-1">
+                      <span className="text-slate-500 dark:text-slate-400">Footer text</span>
+                      <input
+                        type="text"
+                        placeholder="e.g. Confidential"
+                        value={options.page.footer.center ?? options.page.footer.left ?? ''}
+                        onChange={(e) =>
+                          updatePage({
+                            footer: {
+                              ...options.page?.footer,
+                              left: undefined,
+                              center: e.target.value || undefined,
+                            },
+                          })
+                        }
+                        className="w-full px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-slate-500 dark:text-slate-400">Page numbers</span>
+                      <select
+                        value={
+                          options.page.footer.pageNumbers === 'x-of-y'
+                            ? 'x-of-y'
+                            : options.page.footer.pageNumbers
+                              ? 'page'
+                              : 'off'
+                        }
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          updatePage({
+                            footer: {
+                              ...options.page?.footer,
+                              pageNumbers:
+                                v === 'x-of-y' ? 'x-of-y' : v === 'page' ? true : false,
+                            },
+                          });
+                        }}
+                        className="w-full px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="x-of-y">Page X of Y</option>
+                        <option value="page">Page X</option>
+                        <option value="off">None</option>
+                      </select>
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {(options.page?.header || options.page?.footer) && (
+                <label className="flex items-center justify-between gap-2 cursor-pointer pt-1">
+                  <span className="text-slate-700 dark:text-slate-300">Different first page</span>
+                  <input
+                    type="checkbox"
+                    checked={!!options.page?.differentFirstPage}
+                    onChange={(e) => updatePage({ differentFirstPage: e.target.checked })}
+                    className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
+                  />
+                </label>
+              )}
+            </section>
+
+            {/* Table of Contents */}
             <section className="space-y-2.5 pt-4 border-t border-slate-200 dark:border-slate-800">
               <h2 className="font-semibold text-slate-900 dark:text-slate-100">
-                Headers, Footers &amp; TOC
+                Table of Contents
               </h2>
-              <label className="block space-y-1">
-                <span className="text-slate-600 dark:text-slate-400">Header text</span>
-                <input
-                  type="text"
-                  placeholder="Document Title"
-                  value={options.page?.header?.center ?? options.page?.header?.right ?? ''}
-                  onChange={(e) =>
-                    updatePage({
-                      header: e.target.value ? { center: e.target.value } : undefined,
-                    })
-                  }
-                  className="w-full px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-slate-600 dark:text-slate-400">Footer text</span>
-                <input
-                  type="text"
-                  placeholder="Confidential"
-                  value={options.page?.footer?.center ?? options.page?.footer?.left ?? ''}
-                  onChange={(e) =>
-                    updatePage({
-                      footer: {
-                        ...(options.page?.footer ?? {}),
-                        center: e.target.value || undefined,
-                      },
-                    })
-                  }
-                  className="w-full px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                />
-              </label>
-              <label className="flex items-center justify-between gap-2 cursor-pointer pt-1">
-                <span className="text-slate-700 dark:text-slate-300">Footer "Page X of Y"</span>
-                <input
-                  type="checkbox"
-                  checked={!!options.page?.footer?.pageNumbers}
-                  onChange={(e) =>
-                    updatePage({
-                      footer: {
-                        ...(options.page?.footer ?? {}),
-                        pageNumbers: e.target.checked ? 'x-of-y' : false,
-                      },
-                    })
-                  }
-                  className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
-                />
-              </label>
-              <label className="flex items-center justify-between gap-2 cursor-pointer">
-                <span className="text-slate-700 dark:text-slate-300">Different first page</span>
-                <input
-                  type="checkbox"
-                  checked={!!options.page?.differentFirstPage}
-                  onChange={(e) => updatePage({ differentFirstPage: e.target.checked })}
-                  className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
-                />
-              </label>
               <label className="flex items-center justify-between gap-2 cursor-pointer">
                 <span className="text-slate-700 dark:text-slate-300">Insert Table of Contents</span>
                 <input
@@ -515,6 +652,65 @@ export function InspectorSidebar({
                   onChange={(e) => updateMath({ libreOfficeCompat: e.target.checked })}
                   className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
                 />
+              </label>
+            </section>
+
+            {/* Diagrams (Mermaid, Graphviz, SVG) */}
+            <section className="space-y-2.5 pt-4 border-t border-slate-200 dark:border-slate-800">
+              <h2 className="font-semibold text-slate-900 dark:text-slate-100">
+                Diagrams &amp; Graphs
+              </h2>
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span className="text-slate-700 dark:text-slate-300">
+                  Render Mermaid, Graphviz &amp; SVG
+                </span>
+                <input
+                  type="checkbox"
+                  checked={
+                    options.diagrams === false
+                      ? false
+                      : typeof options.diagrams === 'object'
+                        ? options.diagrams.enabled !== false
+                        : true
+                  }
+                  onChange={(e) =>
+                    onChange({
+                      ...options,
+                      diagrams: {
+                        ...(typeof options.diagrams === 'object' ? options.diagrams : {}),
+                        enabled: e.target.checked,
+                      },
+                    })
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-slate-600 dark:text-slate-400">Mermaid theme</span>
+                <select
+                  value={
+                    typeof options.diagrams === 'object' && options.diagrams.theme
+                      ? options.diagrams.theme
+                      : 'default'
+                  }
+                  onChange={(e) =>
+                    onChange({
+                      ...options,
+                      diagrams: {
+                        ...(typeof options.diagrams === 'object' ? options.diagrams : {}),
+                        enabled: true,
+                        theme: e.target.value as 'default' | 'neutral' | 'forest' | 'dark' | 'base',
+                      },
+                    })
+                  }
+                  className="w-full px-2 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="default">Default</option>
+                  <option value="neutral">Neutral (Print)</option>
+                  <option value="forest">Forest</option>
+                  <option value="base">Base</option>
+                  <option value="dark">Dark</option>
+                </select>
               </label>
             </section>
 

@@ -9,6 +9,7 @@ import {
   parseImageTitleSize,
   resolveSafeLocalPath,
   scaleImageToFit,
+  sniffImageFormat,
   validateDocxBuffer,
   validateRemoteImageUrl,
 } from '../src/core/entry-node';
@@ -31,12 +32,45 @@ describe('Image Sizing, Alignment, Adapter & SVG Fallback', () => {
       title: '',
       isExplicitSize: true,
     });
+    expect(parseImageTitleSize({ title: '400xauto' }, img)).toEqual({
+      width: 400,
+      height: 200,
+      title: '',
+      isExplicitSize: true,
+    });
+    expect(parseImageTitleSize({ title: 'autox250' }, img)).toEqual({
+      width: 500,
+      height: 250,
+      title: '',
+      isExplicitSize: true,
+    });
     expect(parseImageTitleSize({ title: 'A normal caption' }, img)).toEqual({
       width: 1000,
       height: 500,
       title: 'A normal caption',
       isExplicitSize: false,
     });
+  });
+
+  it('sniffs image formats from raw magic bytes and embeds reference-style & HTML img tags', async () => {
+    expect(sniffImageFormat(createFallbackPngBytes())).toBe('png');
+    expect(sniffImageFormat(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]))).toBe('jpg');
+    expect(sniffImageFormat(new TextEncoder().encode('GIF89a'))).toBe('gif');
+    expect(sniffImageFormat(new Uint8Array([0x42, 0x4d, 0x00, 0x00]))).toBe('bmp');
+    expect(
+      sniffImageFormat(new TextEncoder().encode('RIFF\x00\x00\x00\x00WEBP')),
+    ).toBe('webp');
+    expect(sniffImageFormat(new TextEncoder().encode('<svg width="10" height="10"></svg>'))).toBe('svg');
+    expect(sniffImageFormat(new TextEncoder().encode('<!DOCTYPE html><html></html>'))).toBeNull();
+
+    const dataUri = `data:image/png;base64,${ONE_PX_PNG_BASE64}`;
+    const md = `![Ref Banner][banner]\n\n<img src="${dataUri}" alt="Html Img" width="240">\n\n[banner]: ${dataUri} "180xauto"`;
+    const conv = new MarkdownDocx(md);
+    const buf = await conv.toBuffer();
+    const val = await validateDocxBuffer(buf);
+    expect(val.valid).toBe(true);
+    expect(val.parts.filter((p) => p.startsWith('word/media/')).length).toBeGreaterThanOrEqual(1);
+    expect(conv.warnings.filter((w) => w.code === 'MISSING_IMAGE')).toHaveLength(0);
   });
 
   it('scales images accurately in actual, auto, and fit modes', () => {

@@ -97,4 +97,80 @@ Fenced math blocks:
     expect(val.valid).toBe(true);
     expect(val.hasMath).toBe(true);
   });
+
+  it('parses LaTeX \\(...\\), \\[...\\], and \\begin{equation} delimiters with stretchy OMML brackets and matrix columns without altering code fences', async () => {
+    const md = `Inline equation: \\( E = mc^2 \\)
+
+Display recurrence:
+
+\\[
+T(n) = 2T\\left(\\frac{n}{2}\\right) + O(n)
+\\]
+
+Probability:
+
+\\[
+P(A \\mid B) = \\frac{P(B \\mid A)P(A)}{P(B)}
+\\]
+
+Matrix:
+
+\\[
+A =
+\\begin{bmatrix}
+2 & 4 & 6 \\\\
+1 & 3 & 5 \\\\
+7 & 8 & 9
+\\end{bmatrix}
+\\]
+
+\`\`\`bash
+# Code fences with \\( and \\[ must remain untouched
+echo "\\(not math\\)"
+\`\`\`
+`;
+
+    const buf = await new MarkdownDocx(md).toBuffer();
+    const val = await validateDocxBuffer(buf);
+    expect(val.valid).toBe(true);
+    expect(val.hasMath).toBe(true);
+    expect(val.documentXml).toContain('<m:f>');
+    expect(val.documentXml).toContain('<m:d>'); // stretchy brackets for \left(...\right) and bmatrix
+    expect(val.documentXml).toContain('<m:m>'); // native OMML matrix
+    expect(val.documentXml).toContain('m:mcs'); // matrix column count specification
+    expect(val.documentXml).toContain('\\(not math\\)'); // code fence preserved verbatim
+  });
+
+  it('preserves all rows in \\begin{align}, single-sided \\begin{cases}, overline bars, and tex code fences', async () => {
+    const md = `\\begin{align}
+f(x) &= x^2 + 2x + 1 \\\\
+f'(x) &= 2x + 2
+\\end{align}
+
+$$
+g(x) = \\begin{cases}
+x^2 & x \\ge 0 \\\\
+-x & x < 0
+\\end{cases}
+$$
+
+\`\`\`tex
+\\overline{AB} + \\underline{CD}
+\`\`\`
+`;
+
+    const buf = await new MarkdownDocx(md).toBuffer();
+    const val = await validateDocxBuffer(buf);
+    expect(val.valid).toBe(true);
+    expect(val.hasMath).toBe(true);
+    // All align rows preserved (both rows present in m:mr, not truncated to f(x))
+    const mrMatches = val.documentXml.match(/<m:mr>/g) ?? [];
+    expect(mrMatches.length).toBeGreaterThanOrEqual(4); // 2 rows for align + 2 rows for cases
+    expect(val.documentXml).toContain('m:mcJc m:val="right"');
+    expect(val.documentXml).toContain('m:mcJc m:val="left"');
+    expect(val.documentXml).toContain('m:begChr m:val="{"');
+    expect(val.documentXml).toContain('m:endChr m:val=""');
+    expect(val.documentXml).toContain('<m:bar>');
+  });
 });
+

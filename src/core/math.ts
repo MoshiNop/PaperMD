@@ -9,6 +9,7 @@ import {
   MathSubSuperScript,
   MathSum,
   MathSuperScript,
+  XmlAttributeComponent,
   XmlComponent,
 } from 'docx';
 import { XMLParser } from 'fast-xml-parser';
@@ -16,8 +17,50 @@ import katex from 'katex';
 import type { MathOptions, PaperMdWarning } from './types';
 
 // ============================================================
-// Native OOXML OMML Matrix Components (m:m / m:mr / m:e)
+// Native OOXML OMML Matrix (m:m) & Stretchy Delimiter (m:d)
 // ============================================================
+
+class MathValAttr extends XmlAttributeComponent<{ val: string | number }> {
+  protected readonly xmlKeys = { val: 'm:val' };
+}
+
+class MathValElement extends XmlComponent {
+  constructor(tag: string, val: string | number) {
+    super(tag);
+    this.root.push(new MathValAttr({ val }));
+  }
+}
+
+class MathMatrixColProps extends XmlComponent {
+  constructor(colCount: number, jc: 'left' | 'center' | 'right' = 'center') {
+    super('m:mcPr');
+    this.root.push(new MathValElement('m:count', colCount));
+    this.root.push(new MathValElement('m:mcJc', jc));
+  }
+}
+
+class MathMatrixCol extends XmlComponent {
+  constructor(colCount: number, jc: 'left' | 'center' | 'right' = 'center') {
+    super('m:mc');
+    this.root.push(new MathMatrixColProps(colCount, jc));
+  }
+}
+
+class MathMatrixCols extends XmlComponent {
+  constructor(colAligns: Array<'left' | 'center' | 'right'>) {
+    super('m:mcs');
+    for (const align of colAligns) {
+      this.root.push(new MathMatrixCol(1, align));
+    }
+  }
+}
+
+class MathMatrixProps extends XmlComponent {
+  constructor(colAligns: Array<'left' | 'center' | 'right'>) {
+    super('m:mPr');
+    this.root.push(new MathMatrixCols(colAligns));
+  }
+}
 
 class MathMatrixElement extends XmlComponent {
   constructor(children: MathComponent[]) {
@@ -38,11 +81,52 @@ class MathMatrixRow extends XmlComponent {
 }
 
 class MathMatrix extends XmlComponent {
-  constructor(rows: MathComponent[][][]) {
+  constructor(rows: MathComponent[][][], colAligns?: Array<'left' | 'center' | 'right'>) {
     super('m:m');
+    const colCount = Math.max(1, ...rows.map((r) => r.length));
+    const normalizedAligns: Array<'left' | 'center' | 'right'> = Array.from(
+      { length: colCount },
+      (_, i) => colAligns?.[i] ?? 'center',
+    );
+    this.root.push(new MathMatrixProps(normalizedAligns));
     for (const row of rows) {
-      this.root.push(new MathMatrixRow(row));
+      const padded =
+        row.length < colCount
+          ? [...row, ...Array.from({ length: colCount - row.length }, () => [new MathRun(' ')])]
+          : row;
+      this.root.push(new MathMatrixRow(padded));
     }
+  }
+}
+
+class MathDelimiterProps extends XmlComponent {
+  constructor(begChr: string, endChr: string) {
+    super('m:dPr');
+    this.root.push(new MathValElement('m:begChr', begChr));
+    this.root.push(new MathValElement('m:endChr', endChr));
+  }
+}
+
+class MathDelimiter extends XmlComponent {
+  constructor(begChr: string, endChr: string, children: MathComponent[]) {
+    super('m:d');
+    this.root.push(new MathDelimiterProps(begChr, endChr));
+    this.root.push(new MathMatrixElement(children.length ? children : [new MathRun(' ')]));
+  }
+}
+
+class MathBarProps extends XmlComponent {
+  constructor(pos: 'top' | 'bot') {
+    super('m:barPr');
+    this.root.push(new MathValElement('m:pos', pos));
+  }
+}
+
+class MathBar extends XmlComponent {
+  constructor(pos: 'top' | 'bot', children: MathComponent[]) {
+    super('m:bar');
+    this.root.push(new MathBarProps(pos));
+    this.root.push(new MathMatrixElement(children.length ? children : [new MathRun(' ')]));
   }
 }
 
@@ -59,6 +143,19 @@ const xmlParser = new XMLParser({
   preserveOrder: true,
   trimValues: false,
 });
+
+const OPEN_TO_CLOSE_DELIM: Record<string, Set<string>> = {
+  '(': new Set([')', ']', '}']),
+  '[': new Set([']', ')', '}']),
+  '{': new Set(['}', ']', ')', '']),
+  '|': new Set(['|', '']),
+  '∣': new Set(['∣', '|', '']),
+  '∥': new Set(['∥', '']),
+  '‖': new Set(['‖', '']),
+  '⟨': new Set(['⟩', '']),
+  '⌈': new Set(['⌉', '']),
+  '⌊': new Set(['⌋', '']),
+};
 
 function tagName(node: MathMlNode | undefined): string {
   if (!node || typeof node !== 'object') return '';
@@ -82,6 +179,24 @@ function findFirst(nodes: MathMlNode[], name: string): MathMlNode | undefined {
     if (found) return found;
   }
   return undefined;
+}
+
+function hasTallMathStructure(nodes: MathMlNode[]): boolean {
+  for (const n of nodes) {
+    const t = tagName(n);
+    if (
+      t === 'mfrac' ||
+      t === 'mtable' ||
+      t === 'msqrt' ||
+      t === 'mroot' ||
+      t === 'munderover' ||
+      t === 'msubsup'
+    ) {
+      return true;
+    }
+    if (hasTallMathStructure(childrenOf(n))) return true;
+  }
+  return false;
 }
 
 function directText(nodes: MathMlNode[]): string {
@@ -128,7 +243,50 @@ function naryAsSubSup(
   return out;
 }
 
+function isStretchyOrMatrixDelim(node: MathMlNode | undefined): { char: string; stretchy: boolean } | null {
+  if (!node || tagName(node) !== 'mo') return null;
+  const txt = directText(childrenOf(node)).trim();
+  const attrs = node[':@'] || {};
+  const stretchy = attrs.stretchy === 'true' || attrs.fence === 'true';
+  return { char: txt, stretchy };
+}
+
 function walkChildren(nodes: MathMlNode[], loCompat: boolean): MathComponent[] {
+  // Detect KaTeX delimited mrow: <mo stretchy="true">(</mo> ... <mo stretchy="true">)</mo>
+  // or <mo>[</mo><mtable>...</mtable><mo>]</mo>
+  if (nodes.length >= 2) {
+    const firstMo = isStretchyOrMatrixDelim(nodes[0]);
+    const lastMo = isStretchyOrMatrixDelim(nodes[nodes.length - 1]);
+    if (firstMo && lastMo && firstMo.char in OPEN_TO_CLOSE_DELIM) {
+      const allowedClose = OPEN_TO_CLOSE_DELIM[firstMo.char];
+      if (allowedClose.has(lastMo.char)) {
+        const innerNodes = nodes.slice(1, -1);
+        const containsTable = innerNodes.some((n) => tagName(n) === 'mtable' || !!findFirst(childrenOf(n), 'mtable'));
+        if (firstMo.stretchy || lastMo.stretchy || containsTable || hasTallMathStructure(innerNodes)) {
+          // In LibreOffice compat mode, bracketed tables emit their own [ ... ] inline
+          if (loCompat && containsTable) {
+            return walkChildren(innerNodes, loCompat);
+          }
+          const inner = walkChildren(innerNodes, loCompat);
+          return [
+            new MathDelimiter(firstMo.char, lastMo.char, inner) as unknown as MathComponent,
+          ];
+        }
+      }
+    } else if (firstMo && firstMo.char in OPEN_TO_CLOSE_DELIM && firstMo.stretchy) {
+      // Single-sided opening fence such as \begin{cases} ... \end{cases}
+      const restNodes = nodes.slice(1);
+      const containsTable = restNodes.some((n) => tagName(n) === 'mtable' || !!findFirst(childrenOf(n), 'mtable'));
+      if (containsTable) {
+        if (loCompat) {
+          return [new MathRun(firstMo.char), ...walkChildren(restNodes, loCompat)];
+        }
+        const inner = walkChildren(restNodes, loCompat);
+        return [new MathDelimiter(firstMo.char, '', inner) as unknown as MathComponent];
+      }
+    }
+  }
+
   let out: MathComponent[] = [];
 
   for (let i = 0; i < nodes.length; i++) {
@@ -334,6 +492,10 @@ function walkNode(node: MathMlNode | undefined, loCompat: boolean): MathComponen
 
     case 'mover': {
       const base = walkNode(kids[0], loCompat);
+      const overText = kids[1] ? directText(childrenOf(kids[1])).trim() : '';
+      if (overText === '¯' || overText === '‾' || overText === 'ˉ' || overText === '―' || overText === '─') {
+        return [new MathBar('top', base) as unknown as MathComponent];
+      }
       const over = walkNode(kids[1], loCompat);
       return [
         new MathSuperScript({
@@ -345,6 +507,10 @@ function walkNode(node: MathMlNode | undefined, loCompat: boolean): MathComponen
 
     case 'munder': {
       const base = walkNode(kids[0], loCompat);
+      const underText = kids[1] ? directText(childrenOf(kids[1])).trim() : '';
+      if (underText === '_' || underText === '―' || underText === '─' || underText === '‾') {
+        return [new MathBar('bot', base) as unknown as MathComponent];
+      }
       const under = walkNode(kids[1], loCompat);
       return [
         new MathSubScript({
@@ -369,11 +535,20 @@ function walkNode(node: MathMlNode | undefined, loCompat: boolean): MathComponen
 
     case 'mtable': {
       const rows = kids.filter((k) => tagName(k) === 'mtr');
+      const filterCells = (row: MathMlNode): MathMlNode[] =>
+        childrenOf(row).filter((c) => {
+          if (tagName(c) !== 'mtd') return false;
+          const cls = c[':@']?.class ?? '';
+          if (cls.includes('mtr-glue')) return false;
+          if (cls.includes('mml-eqn-num') && !directText(childrenOf(c)).trim()) return false;
+          return true;
+        });
+
       if (loCompat) {
         const parts: MathComponent[] = [new MathRun('[')];
         rows.forEach((row, ri) => {
           if (ri > 0) parts.push(new MathRun('; '));
-          const cells = childrenOf(row).filter((c) => tagName(c) === 'mtd');
+          const cells = filterCells(row);
           cells.forEach((cell, ci) => {
             if (ci > 0) parts.push(new MathRun(', '));
             parts.push(...walkChildren(childrenOf(cell), loCompat));
@@ -384,7 +559,7 @@ function walkNode(node: MathMlNode | undefined, loCompat: boolean): MathComponen
       }
 
       const rowsCells: MathComponent[][][] = rows.map((row) => {
-        const cells = childrenOf(row).filter((c) => tagName(c) === 'mtd');
+        const cells = filterCells(row);
         return cells.map((cell) => {
           const rendered = walkChildren(childrenOf(cell), loCompat);
           return rendered.length ? rendered : [new MathRun(' ')];
@@ -392,18 +567,25 @@ function walkNode(node: MathMlNode | undefined, loCompat: boolean): MathComponen
       });
 
       if (!rowsCells.length) return [];
-      return [new MathMatrix(rowsCells) as unknown as MathComponent];
+
+      const rawColAlign = (node[':@']?.columnalign ?? '').trim();
+      const colAligns = rawColAlign
+        ? rawColAlign
+            .split(/\s+/)
+            .map((a): 'left' | 'center' | 'right' =>
+              a === 'left' || a === 'right' ? a : 'center',
+            )
+        : undefined;
+
+      return [new MathMatrix(rowsCells, colAligns) as unknown as MathComponent];
     }
 
     case 'mfenced': {
       const attrs = node[':@'] || {};
       const open = attrs.open ?? '(';
       const close = attrs.close ?? ')';
-      const out: MathComponent[] = [];
-      if (open) out.push(new MathRun(open));
-      out.push(...walkChildren(kids, loCompat));
-      if (close) out.push(new MathRun(close));
-      return out;
+      const inner = walkChildren(kids, loCompat);
+      return [new MathDelimiter(open, close, inner) as unknown as MathComponent];
     }
 
     default:
@@ -424,10 +606,10 @@ export function mathmlToDocxChildren(
   const mathNode = findFirst(parsed, 'math');
   if (!mathNode) return [];
 
+  // Walk direct children of <semantics> (or <math>) so top-level <mtable> from
+  // \begin{align}/\begin{gather} is never bypassed by recursing for an inner <mrow>.
   const semantics = findFirst(childrenOf(mathNode), 'semantics');
-  const root = semantics
-    ? findFirst(childrenOf(semantics), 'mrow') || semantics
-    : findFirst(childrenOf(mathNode), 'mrow') || mathNode;
+  const root = semantics || mathNode;
 
   return walkChildren(childrenOf(root), loCompat);
 }
@@ -507,8 +689,12 @@ const MACRO_MAP: ReadonlyArray<[string, string]> = [
   ['propto', '∝'],
   ['ll', '≪'],
   ['gg', '≫'],
+  ['mid', '∣'],
+  ['parallel', '∥'],
+  ['perp', '⊥'],
   // Special symbols & set theory
   ['infty', '∞'],
+  ['hbar', 'ℏ'],
   ['in', '∈'],
   ['notin', '∉'],
   ['ni', '∋'],
@@ -539,6 +725,14 @@ const MACRO_MAP: ReadonlyArray<[string, string]> = [
   ['dots', '…'],
   ['cdots', '⋯'],
   ['ldots', '…'],
+  ['qquad', '  '],
+  ['quad', ' '],
+  ['langle', '⟨'],
+  ['rangle', '⟩'],
+  ['lfloor', '⌊'],
+  ['rfloor', '⌋'],
+  ['lceil', '⌈'],
+  ['rceil', '⌉'],
   ['textasciitilde', '~'],
   ['textbackslash', '\\'],
   ['textasciicircum', '^'],

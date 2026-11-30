@@ -1,6 +1,7 @@
 import mammoth from 'mammoth';
 import { describe, expect, it } from 'vitest';
 import {
+  createFallbackPngBytes,
   MarkdownDocx,
   PaperMdError,
   validateDocxBuffer,
@@ -57,6 +58,14 @@ After LaTeX newpage.
     expect(text).toContain('Architecture Spec');
     expect(text).toContain('Release 1.0');
     expect(text).toContain('Jane Doe');
+  });
+
+  it('omits header and footer XML parts completely by default when not enabled', async () => {
+    const buf = await new MarkdownDocx('# Clean Document\n\nNo headers or footers by default.').toBuffer();
+    const val = await validateDocxBuffer(buf);
+    expect(val.valid).toBe(true);
+    expect(val.parts.some((p) => p.startsWith('word/header'))).toBe(false);
+    expect(val.parts.some((p) => p.startsWith('word/footer'))).toBe(false);
   });
 
   it('syntax-highlights code blocks with colored runs and line numbers', async () => {
@@ -231,5 +240,67 @@ Claim with endnote[^e1].
     const val = await validateDocxBuffer(buf);
     expect(val.valid).toBe(true);
     expect(val.documentXml.length).toBeGreaterThan(1_000_000); // >1MB uncompressed OOXML
+  });
+
+  it('embeds Mermaid, Graphviz DOT, and SVG diagrams via diagramRenderer and preserves source gracefully on fallback', async () => {
+    const md = `# Diagrams
+
+\`\`\`mermaid
+flowchart TD
+  A[Start] --> B[End]
+\`\`\`
+
+\`\`\`dot
+digraph G { A -> B; }
+\`\`\`
+
+\`\`\`svg
+<svg width="100" height="40"></svg>
+\`\`\`
+
+Table with inline HTML:
+
+| Col | Content |
+|---|---|
+| A | <span>Inline span</span> and <em>emphasis</em> |
+
+<dl>
+  <dt>Definition list</dt>
+  <dd>Is rendered cleanly without warnings.</dd>
+</dl>
+`;
+
+    const renderedFormats: string[] = [];
+    const conv = new MarkdownDocx(md, {
+      diagramRenderer: {
+        async render(_code, format) {
+          renderedFormats.push(format);
+          return {
+            type: 'png',
+            data: createFallbackPngBytes(),
+            width: 400,
+            height: 200,
+          };
+        },
+      },
+    });
+    const buf = await conv.toBuffer();
+    const val = await validateDocxBuffer(buf);
+    expect(val.valid).toBe(true);
+    expect(renderedFormats).toEqual(['mermaid', 'graphviz', 'svg']);
+    expect(val.parts.some((p) => p.startsWith('word/media/'))).toBe(true);
+    expect(val.documentXml.match(/<w:drawing>/g)?.length).toBe(3);
+    expect(conv.warnings.filter((w) => w.code === 'UNSUPPORTED_HTML')).toHaveLength(0);
+
+    // Fallback when no renderer is provided: preserves code blocks cleanly with warning
+    const fallbackConv = new MarkdownDocx(md);
+    const fallbackBuf = await fallbackConv.toBuffer();
+    const fallbackVal = await validateDocxBuffer(fallbackBuf);
+    expect(fallbackVal.valid).toBe(true);
+    expect(fallbackConv.warnings.some((w) => w.code === 'DIAGRAM_FALLBACK')).toBe(true);
+    const fallbackText = (await mammoth.extractRawText({ buffer: fallbackBuf })).value;
+    expect(fallbackText).toContain('flowchart TD');
+    expect(fallbackText).toContain('Inline span');
+    expect(fallbackText).toContain('Definition list');
   });
 });

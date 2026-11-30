@@ -17,6 +17,7 @@ export default defineConfig([
     sourcemap: true,
     splitting: false,
     treeshake: true,
+    external: ['mermaid', '@viz-js/viz'],
     target: 'es2022',
   },
   {

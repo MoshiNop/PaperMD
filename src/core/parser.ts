@@ -7,9 +7,11 @@ import YAML from 'yaml';
 import { getScriptProfile, isRtlText } from './scripts';
 import type {
   AlertType,
+  DiagramFormat,
   HtmlHandlingMode,
   ImageTokenLike,
   IrBlock,
+  IrDiagramSource,
   IrDocument,
   IrFootnoteDef,
   IrFrontmatter,
@@ -21,6 +23,184 @@ import type {
   MarkdownDocxOptions,
   PaperMdWarning,
 } from './types';
+
+// ============================================================
+// LaTeX Math Delimiter Preprocessor (\(...\), \[...\], \begin{equation})
+// ============================================================
+
+function replaceInlineLatexOutsideCodeSpans(line: string): string {
+  // Split by inline code spans (`...`, ``...``, etc.) so code examples are never modified
+  const parts: string[] = [];
+  let i = 0;
+  let textStart = 0;
+
+  const transformSegment = (seg: string): string => {
+    // Inline \( ... \) -> $...$ (trimmed inside so remark-math always parses cleanly)
+    let out = seg.replace(/\\\((.+?)\\\)/g, (_m, inner: string) => {
+      const trimmed = inner.trim();
+      return trimmed ? `$${trimmed}$` : _m;
+    });
+    // Single-line \[ ... \] -> display math block
+    out = out.replace(/\\\[(.+?)\\\]/g, (_m, inner: string) => {
+      const trimmed = inner.trim();
+      return trimmed ? `\n\n$$\n${trimmed}\n$$\n\n` : _m;
+    });
+    return out;
+  };
+
+  while (i < line.length) {
+    if (line[i] === '`') {
+      let tickCount = 0;
+      while (i + tickCount < line.length && line[i + tickCount] === '`') tickCount++;
+      const delimiter = '`'.repeat(tickCount);
+      const closeIdx = line.indexOf(delimiter, i + tickCount);
+      if (closeIdx !== -1) {
+        if (i > textStart) {
+          parts.push(transformSegment(line.slice(textStart, i)));
+        }
+        parts.push(line.slice(i, closeIdx + tickCount));
+        i = closeIdx + tickCount;
+        textStart = i;
+        continue;
+      }
+      i += tickCount;
+    } else {
+      i++;
+    }
+  }
+
+  if (textStart < line.length) {
+    parts.push(transformSegment(line.slice(textStart)));
+  }
+
+  return parts.join('');
+}
+
+export function normalizeLatexMathDelimiters(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const out: string[] = [];
+
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let inDollarBlock = false;
+  let inBracketMath = false;
+  let bracketLines: string[] = [];
+  let inLatexEnv: string | null = null;
+  let latexEnvLines: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    // Track fenced code blocks (``` or ~~~) and leave them completely untouched
+    if (!inBracketMath && !inLatexEnv && !inDollarBlock) {
+      const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        if (!inFence) {
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+          out.push(line);
+          continue;
+        }
+        if (
+          marker[0] === fenceChar &&
+          marker.length >= fenceLen &&
+          /^\s*$/.test(line.slice(fenceMatch[0].length))
+        ) {
+          inFence = false;
+          out.push(line);
+          continue;
+        }
+      }
+    }
+
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+
+    // Track existing $$ ... $$ display math blocks so we don't double-wrap inner \begin{...}
+    if (!inBracketMath && !inLatexEnv && /^\s*\$\$\s*$/.test(line)) {
+      inDollarBlock = !inDollarBlock;
+      out.push(line);
+      continue;
+    }
+    if (inDollarBlock) {
+      out.push(line);
+      continue;
+    }
+
+    // Multi-line \[ ... \] display math block
+    if (inBracketMath) {
+      const closeMatch = line.match(/^(.*)\\\]\s*$/);
+      if (closeMatch) {
+        if (closeMatch[1].trim()) bracketLines.push(closeMatch[1]);
+        out.push('', '$$', ...bracketLines, '$$', '');
+        bracketLines = [];
+        inBracketMath = false;
+      } else {
+        bracketLines.push(line);
+      }
+      continue;
+    }
+
+    // Multi-line \begin{equation|align|gather}...\end{...} standalone block
+    if (inLatexEnv) {
+      latexEnvLines.push(line);
+      const endRe = new RegExp(`\\\\end\\{${inLatexEnv.replace('*', '\\*')}\\}\\s*$`);
+      if (endRe.test(line)) {
+        out.push('', '$$', ...latexEnvLines, '$$', '');
+        latexEnvLines = [];
+        inLatexEnv = null;
+      }
+      continue;
+    }
+
+    // Detect opening \[ on its own line (or with trailing expression on same line)
+    const openBracket = line.match(/^\s*\\\[(.*)$/);
+    if (openBracket) {
+      const rest = openBracket[1];
+      const sameLineClose = rest.match(/^(.*)\\\]\s*$/);
+      if (sameLineClose) {
+        out.push('', '$$', sameLineClose[1].trim(), '$$', '');
+      } else {
+        inBracketMath = true;
+        bracketLines = rest.trim() ? [rest] : [];
+      }
+      continue;
+    }
+
+    // Detect standalone \begin{equation|align|gather|aligned|gathered|multline|flalign|eqnarray} block
+    const envMatch = line.match(
+      /^\s*\\begin\{(equation\*?|align\*?|aligned|gather\*?|gathered|multline\*?|flalign\*?|eqnarray\*?)\}/,
+    );
+    if (envMatch) {
+      const envName = envMatch[1];
+      const endRe = new RegExp(`\\\\end\\{${envName.replace('*', '\\*')}\\}\\s*$`);
+      if (endRe.test(line)) {
+        out.push('', '$$', line.trim(), '$$', '');
+      } else {
+        inLatexEnv = envName;
+        latexEnvLines = [line];
+      }
+      continue;
+    }
+
+    out.push(replaceInlineLatexOutsideCodeSpans(line));
+  }
+
+  // Unclosed blocks fall back gracefully without dropping content
+  if (inBracketMath) {
+    out.push('\\[', ...bracketLines);
+  }
+  if (inLatexEnv) {
+    out.push(...latexEnvLines);
+  }
+
+  return out.join('\n');
+}
 
 // ============================================================
 // Emoji Shortcodes & Smart Typography
@@ -131,7 +311,7 @@ function extractPlainTextFromInlines(inlines: IrInline[]): string {
 // Safe HTML Subset Parsing
 // ============================================================
 
-const SAFE_INLINE_TAG_RE = /^<(\/?)(br|sub|sup|u|mark|kbd|img)\b([^>]*)(\/?)>$/i;
+const SAFE_INLINE_TAG_RE = /^<(\/?)(br|sub|sup|u|mark|kbd|img|span|em|i|strong|b|s|del|code)\b([^>]*)(\/?)>$/i;
 const ALERT_HEADER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i;
 const ALERT_TITLES: Record<AlertType, string> = {
   NOTE: 'Note',
@@ -142,22 +322,30 @@ const ALERT_TITLES: Record<AlertType, string> = {
 };
 
 function parseHtmlImgTag(raw: string): IrImageInline | null {
-  const srcMatch = raw.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
-  if (!srcMatch) return null;
-  const altMatch = raw.match(/\balt\s*=\s*["']([^"']*)["']/i);
-  const widthMatch = raw.match(/\bwidth\s*=\s*["'](\d+%?)["']/i);
-  const heightMatch = raw.match(/\bheight\s*=\s*["'](\d+%?)["']/i);
-  const titleMatch = raw.match(/\btitle\s*=\s*["']([^"']*)["']/i);
+  const srcMatch = raw.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+  const src = srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3];
+  if (!src) return null;
+  const altMatch = raw.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  const widthMatch = raw.match(/\bwidth\s*=\s*(?:"(\d+%?)(?:px)?"|'(\d+%?)(?:px)?'|(\d+%?)(?:px)?\b)/i);
+  const heightMatch = raw.match(/\bheight\s*=\s*(?:"(\d+%?)(?:px)?"|'(\d+%?)(?:px)?'|(\d+%?)(?:px)?\b)/i);
+  const titleMatch = raw.match(/\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
 
-  let title = titleMatch?.[1] ?? null;
-  if (widthMatch && heightMatch) {
-    title = `${widthMatch[1]}x${heightMatch[1]}`;
+  const w = widthMatch?.[1] ?? widthMatch?.[2] ?? widthMatch?.[3];
+  const h = heightMatch?.[1] ?? heightMatch?.[2] ?? heightMatch?.[3];
+  let title = titleMatch?.[1] ?? titleMatch?.[2] ?? null;
+
+  if (w && h) {
+    title = `${w}x${h}`;
+  } else if (w) {
+    title = `${w}xauto`;
+  } else if (h) {
+    title = `autox${h}`;
   }
 
   return {
     type: 'image',
-    href: srcMatch[1],
-    alt: altMatch?.[1] ?? '',
+    href: src,
+    alt: altMatch?.[1] ?? altMatch?.[2] ?? '',
     title,
   };
 }
@@ -208,6 +396,45 @@ function parseHtmlDetails(html: string): { summary: string; bodyMd: string } | n
   return { summary, bodyMd };
 }
 
+function parseHtmlDefinitionList(
+  html: string,
+  options: MarkdownDocxOptions,
+): Extract<IrBlock, { type: 'definitionList' }> | null {
+  const entryMatches = [...html.matchAll(/<(dt|dd)\b[^>]*>([\s\S]*?)<\/\1>/gi)];
+  if (entryMatches.length === 0) return null;
+
+  const items: Array<{ term: IrInline[]; definitions: IrInline[][] }> = [];
+  let current: { term: IrInline[]; definitions: IrInline[][] } | null = null;
+
+  const parseFragment = (frag: string): IrInline[] => {
+    const cleaned = frag.trim();
+    if (!cleaned) return [];
+    const sub = parseMarkdownToIr(cleaned, options);
+    const firstBlock = sub.blocks[0];
+    if (firstBlock && firstBlock.type === 'paragraph') {
+      return firstBlock.children;
+    }
+    return [{ type: 'text', value: cleaned.replace(/<[^>]+>/g, '').trim() }];
+  };
+
+  for (const m of entryMatches) {
+    const tag = m[1].toLowerCase();
+    const content = m[2];
+    if (tag === 'dt') {
+      current = { term: parseFragment(content), definitions: [] };
+      items.push(current);
+    } else if (tag === 'dd') {
+      if (!current) {
+        current = { term: [], definitions: [] };
+        items.push(current);
+      }
+      current.definitions.push(parseFragment(content));
+    }
+  }
+
+  return items.length > 0 ? { type: 'definitionList', items } : null;
+}
+
 // ============================================================
 // Remark mdast → PaperMD IR Transformation
 // ============================================================
@@ -236,12 +463,33 @@ interface ParseContext {
   warnings: PaperMdWarning[];
   bookmarks: Map<string, IrHeadingBookmark>;
   usedSlugs: Set<string>;
+  definitions: Map<string, { url: string; title?: string | null }>;
   imageSources: ImageTokenLike[];
+  diagrams: IrDiagramSource[];
   footnoteOrder: Map<string, number>;
   footnoteDefs: Map<string, IrFootnoteDef>;
   nextFootnoteId: number;
   figureCounter: number;
   tableCounter: number;
+  diagramCounter: number;
+}
+
+function collectDefinitions(
+  nodes: MdastNode[] | undefined,
+  defs: Map<string, { url: string; title?: string | null }>,
+): void {
+  if (!nodes) return;
+  for (const node of nodes) {
+    if (node.type === 'definition' && node.identifier && node.url) {
+      defs.set(node.identifier.toLowerCase(), {
+        url: node.url,
+        title: node.title ?? null,
+      });
+    }
+    if (node.children?.length) {
+      collectDefinitions(node.children, defs);
+    }
+  }
 }
 
 function getFootnoteId(ctx: ParseContext, label: string): number {
@@ -319,6 +567,25 @@ function convertInlines(nodes: MdastNode[] | undefined, ctx: ParseContext): IrIn
         break;
       }
 
+      case 'linkReference': {
+        const key = (node.identifier || node.label || '').toLowerCase();
+        const def = ctx.definitions.get(key);
+        const children = convertInlines(node.children, ctx);
+        if (def) {
+          const isInternal = def.url.startsWith('#') && def.url.length > 1;
+          result.push({
+            type: 'link',
+            href: def.url,
+            title: def.title,
+            isInternal,
+            children,
+          });
+        } else {
+          result.push(...children);
+        }
+        break;
+      }
+
       case 'image': {
         const href = node.url ?? '';
         const alt = node.alt ?? '';
@@ -327,6 +594,23 @@ function convertInlines(nodes: MdastNode[] | undefined, ctx: ParseContext): IrIn
           ctx.imageSources.push({ type: 'image', href, text: alt, title });
         }
         result.push({ type: 'image', href, alt, title });
+        break;
+      }
+
+      case 'imageReference': {
+        const key = (node.identifier || node.label || '').toLowerCase();
+        const def = ctx.definitions.get(key);
+        const alt = node.alt ?? '';
+        if (def) {
+          const href = def.url;
+          const title = def.title ?? null;
+          if (!ctx.options.ignoreImage) {
+            ctx.imageSources.push({ type: 'image', href, text: alt, title });
+          }
+          result.push({ type: 'image', href, alt, title });
+        } else if (alt) {
+          result.push({ type: 'text', value: alt });
+        }
         break;
       }
 
@@ -376,8 +660,11 @@ function convertInlines(nodes: MdastNode[] | undefined, ctx: ParseContext): IrIn
             break;
           }
 
-          // Paired inline tag: <sub>, <sup>, <u>, <mark>, <kbd>
-          if (!isClosing && ['sub', 'sup', 'u', 'mark', 'kbd'].includes(tag)) {
+          // Paired safe inline tags
+          if (
+            !isClosing &&
+            ['sub', 'sup', 'u', 'mark', 'kbd', 'span', 'em', 'i', 'strong', 'b', 's', 'del', 'code'].includes(tag)
+          ) {
             const closeRe = new RegExp(`^</${tag}\\s*>$`, 'i');
             let closeIdx = -1;
             for (let j = i + 1; j < nodes.length; j++) {
@@ -393,7 +680,13 @@ function convertInlines(nodes: MdastNode[] | undefined, ctx: ParseContext): IrIn
               else if (tag === 'mark') result.push({ type: 'mark', children: inner });
               else if (tag === 'sub') result.push({ type: 'sub', children: inner });
               else if (tag === 'sup') result.push({ type: 'sup', children: inner });
-              else if (tag === 'kbd') {
+              else if (tag === 'em' || tag === 'i') result.push({ type: 'em', children: inner });
+              else if (tag === 'strong' || tag === 'b') result.push({ type: 'strong', children: inner });
+              else if (tag === 's' || tag === 'del') result.push({ type: 'del', children: inner });
+              else if (tag === 'span') result.push(...inner);
+              else if (tag === 'code') {
+                result.push({ type: 'codespan', value: extractPlainTextFromInlines(inner) });
+              } else if (tag === 'kbd') {
                 result.push({ type: 'kbd', value: extractPlainTextFromInlines(inner) });
               }
               break;
@@ -585,8 +878,60 @@ function convertBlocks(nodes: MdastNode[] | undefined, ctx: ParseContext): IrBlo
       case 'code': {
         const lang = node.lang?.trim() || undefined;
         const meta = node.meta?.trim() || undefined;
-        if (lang && /^(math|latex|katex)$/i.test(lang)) {
+        const diagramsEnabled =
+          ctx.options.diagrams === false
+            ? false
+            : typeof ctx.options.diagrams === 'object'
+              ? ctx.options.diagrams.enabled !== false
+              : true;
+
+        if (lang && /^(math|latex|tex|katex)$/i.test(lang)) {
           blocks.push({ type: 'mathBlock', value: (node.value ?? '').trim() });
+        } else if (
+          diagramsEnabled &&
+          lang &&
+          /^(mermaid|mmd|dot|graphviz|gv|svg|diagram)$/i.test(lang)
+        ) {
+          const lowerLang = lang.toLowerCase();
+          const value = (node.value ?? '').trim();
+          let format: DiagramFormat | null =
+            lowerLang === 'mermaid' || lowerLang === 'mmd'
+              ? 'mermaid'
+              : lowerLang === 'svg'
+                ? 'svg'
+                : lowerLang === 'dot' || lowerLang === 'graphviz' || lowerLang === 'gv'
+                  ? 'graphviz'
+                  : null;
+
+          // Auto-detect format for generic ```diagram fences
+          if (!format && lowerLang === 'diagram') {
+            if (/^<svg\b/i.test(value)) {
+              format = 'svg';
+            } else if (/^\s*(?:strict\s+)?(?:di)?graph\b/i.test(value)) {
+              format = 'graphviz';
+            } else if (
+              /^\s*(?:flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|xychart-beta|mindmap|timeline|gitGraph|journey|quadrantChart|requirementDiagram|C4Context|C4Container|C4Component|C4Dynamic|C4Deployment|sankey-beta|block-beta|packet-beta|kanban|architecture-beta|radar-beta|treemap-beta)\b/i.test(
+                value,
+              )
+            ) {
+              format = 'mermaid';
+            }
+          }
+
+          if (format) {
+            const id = `diagram-${++ctx.diagramCounter}`;
+            ctx.diagrams.push({ id, format, value });
+            blocks.push({ type: 'diagram', id, format, value });
+          } else {
+            const lineNumbers = meta ? /\b(lineNumbers|showLineNumbers|linenos)\b/i.test(meta) : undefined;
+            blocks.push({
+              type: 'code',
+              lang,
+              meta,
+              value: node.value ?? '',
+              lineNumbers,
+            });
+          }
         } else {
           const lineNumbers = meta ? /\b(lineNumbers|showLineNumbers|linenos)\b/i.test(meta) : undefined;
           blocks.push({
@@ -774,6 +1119,15 @@ function convertBlocks(nodes: MdastNode[] | undefined, ctx: ParseContext): IrBlo
           }
         }
 
+        if (/<(dl|dt|dd)\b/i.test(raw) || /^<\/dl\s*>$/i.test(raw)) {
+          if (/^<\/dl\s*>$/i.test(raw)) break;
+          const dl = parseHtmlDefinitionList(raw, ctx.options);
+          if (dl) {
+            blocks.push(dl);
+            break;
+          }
+        }
+
         ctx.warnings.push({
           code: 'UNSUPPORTED_HTML',
           message: `Dropped unsupported HTML block: ${raw.slice(0, 60)}`,
@@ -874,7 +1228,8 @@ export function parseMarkdownToIr(
   }
   processor.use(remarkMath);
 
-  const tree = processor.parse(markdown) as unknown as MdastNode;
+  const normalizedMarkdown = normalizeLatexMathDelimiters(markdown);
+  const tree = processor.parse(normalizedMarkdown) as unknown as MdastNode;
 
   let frontmatter: IrFrontmatter = {};
   const rootChildren = tree.children ?? [];
@@ -882,18 +1237,24 @@ export function parseMarkdownToIr(
     frontmatter = parseFrontmatterYaml(rootChildren[0].value, warnings);
   }
 
+  const definitions = new Map<string, { url: string; title?: string | null }>();
+  collectDefinitions(rootChildren, definitions);
+
   const ctx: ParseContext = {
     options,
     htmlMode,
     warnings,
     bookmarks: new Map(),
     usedSlugs: new Set(),
+    definitions,
     imageSources: [],
+    diagrams: [],
     footnoteOrder: new Map(),
     footnoteDefs: new Map(),
     nextFootnoteId: 1,
     figureCounter: 0,
     tableCounter: 0,
+    diagramCounter: 0,
   };
 
   const blocks = convertBlocks(rootChildren, ctx);
@@ -916,6 +1277,7 @@ export function parseMarkdownToIr(
     footnotes,
     bookmarks: ctx.bookmarks,
     imageSources: ctx.imageSources,
+    diagrams: ctx.diagrams,
     warnings,
     detectedLang: profile.langTag,
     detectedDir,

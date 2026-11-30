@@ -51,3 +51,74 @@
   box-sizing: border-box;
 }
 
+/* High-precision KaTeX preview typography inside the live DOCX preview */
+.papermd-docx-stage .docx .papermd-katex-preview,
+.papermd-docx-stage .docx .papermd-katex-preview span {
+  white-space: nowrap !important;
+  overflow-wrap: normal !important;
+  hyphens: none !important;
+  min-height: 0 !important;
+}
+
+.papermd-docx-stage .docx .papermd-katex-preview .katex .mtext,
+.papermd-docx-stage .docx .papermd-katex-preview .katex .text {
+  white-space: pre !important;
+}
+
+.papermd-docx-stage .docx .papermd-katex-preview svg {
+  fill: currentColor !important;
+}
+
+.papermd-docx-stage .papermd-katex-inline {
+  display: inline-block;
+  vertical-align: baseline;
+  margin: 0 0.06em;
+  line-height: 1.2;
+}
+
+.papermd-docx-stage .papermd-katex-block {
+  display: block;
+  width: 100%;
+  text-align: center;
+  margin: 0.25em 0;
+  line-height: 1.2;
+}
+
+.papermd-docx-stage .papermd-katex-preview .katex {
+  font-size: 1.06em !important;
+  color: #111827;
+}
+
+.papermd-docx-stage .papermd-katex-block .katex-display {
+  margin: 0.35em 0 !important;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.1em 0;
+}
+
+/* Fallback MathML styling (used in LibreOffice Compat & Builtin Unicode modes) */
+.papermd-docx-stage math {
+  font-family: 'Cambria Math', 'STIX Two Math', 'Latin Modern Math', 'DejaVu Serif', Georgia, math !important;
+  font-size: 1.04em;
+  line-height: 1.4;
+  vertical-align: middle;
+}
+
+.papermd-docx-stage math[display='block'] {
+  display: block math;
+  margin: 0.45em auto;
+  math-style: normal;
+  font-size: 1.1em;
+}
+
+.papermd-docx-stage math mtd {
+  padding: 0.16em 0.5em;
+  text-align: center;
+}
+
+.papermd-docx-stage math .papermd-math-op {
+  padding: 0 0.22em;
+}
+
+
+

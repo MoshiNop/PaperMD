@@ -9,8 +9,26 @@ export interface PlaygroundSample {
   markdown: string;
 }
 
-const SAMPLE_INLINE_PNG =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAW0lEQVR4nO3PsQ0AIAzAwI7/0V0HFEhC4iB3p057M3u3D/gX4K2AtwLeCngr4K2AtwLeCngr4K2AtwLeCngr4K2AtwLeCngr4K2AtwLeCngr4K2AtwLeCngr4K2Atx5a8wH0d4L91QAAAABJRU5ErkJggg==';
+const SAMPLE_PIPELINE_SVG =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="560" height="140" viewBox="0 0 560 140">
+      <rect width="560" height="140" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+      <rect x="24" y="38" width="140" height="64" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+      <text x="94" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#1E3A8A">Markdown</text>
+      <text x="94" y="85" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#475569">GFM · Math · YAML</text>
+      <path d="M168 70 L204 70" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
+      <polygon points="204,65 214,70 204,75" fill="#64748B"/>
+      <rect x="218" y="38" width="136" height="64" rx="8" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.5"/>
+      <text x="286" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#14532D">Typed IR</text>
+      <text x="286" y="85" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#475569">Styles · Images · OMML</text>
+      <path d="M358 70 L394 70" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
+      <polygon points="394,65 404,70 394,75" fill="#64748B"/>
+      <rect x="408" y="38" width="128" height="64" rx="8" fill="#1E3A8A"/>
+      <text x="472" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#FFFFFF">OOXML .docx</text>
+      <text x="472" y="85" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#BFDBFE">Word &amp; LibreOffice</text>
+    </svg>`,
+  );
 
 export const PLAYGROUND_SAMPLES: PlaygroundSample[] = [
   {
@@ -27,7 +45,6 @@ export const PLAYGROUND_SAMPLES: PlaygroundSample[] = [
       page: {
         size: 'A4',
         orientation: 'portrait',
-        footer: { center: 'PaperMD Specification', pageNumbers: 'x-of-y' },
       },
     },
     markdown: `---
@@ -42,7 +59,7 @@ date: 2026-11-30
 PaperMD converts Markdown into **native OOXML Word documents** with real Word styles (\`Heading 1–6\`, \`Quote\`, \`Code\`, \`Caption\`, \`FootnoteText\`), native OMML math, and full theming control[^1]. Jump directly to [Technical Benchmarks](#technical-benchmarks) or inspect [Mathematical Expressions](#mathematical-expressions).
 
 > [!NOTE]
-> Every document generated in this playground is compiled **100% locally in your browser**—no Markdown content or images ever leave your device.
+> Drag and drop or paste local PNG, JPEG, GIF, WebP, or SVG images directly into the editor, or reference remote \`https://\` image URLs—PaperMD embeds them right into the \`.docx\`.
 
 ## Formatting & Safe HTML
 
@@ -71,7 +88,7 @@ $$
 \\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}
 $$
 
-Matrix transformation (toggle **LibreOffice Compat** in Options to compare OMML matrix vs bracketed form):
+Matrix transformation (toggle **LibreOffice Compat** in Settings to compare OMML matrix vs bracketed form):
 
 $$
 A = \\begin{pmatrix} \\cos\\theta & -\\sin\\theta \\\\ \\sin\\theta & \\cos\\theta \\end{pmatrix}
@@ -112,7 +129,7 @@ OOXML
 OMML
 : Office Math Markup Language, enabling natively editable equations in Word and LibreOffice.
 
-![Sample geometric swatch embedded via Data URI](${SAMPLE_INLINE_PNG} "96x96")
+![PaperMD conversion pipeline diagram](${SAMPLE_PIPELINE_SVG} "520x130")
 
 [^1]: PaperMD supports customizable theme colors, font sizes, CSS-shorthand page margins, JSON/YAML config files, and isolated per-document styling.
 `,
@@ -127,9 +144,6 @@ OMML
       page: {
         size: 'Letter',
         orientation: 'portrait',
-        header: { right: 'Journal of Computational Typography' },
-        footer: { pageNumbers: 'x-of-y' },
-        differentFirstPage: true,
       },
     },
     markdown: `---
@@ -228,7 +242,6 @@ date: 2026-11-30
       page: {
         size: 'A4',
         orientation: 'portrait',
-        footer: { left: 'Internal Engineering Memo', pageNumbers: 'x-of-y' },
       },
     },
     markdown: `---
@@ -244,7 +257,7 @@ All release criteria for PaperMD v1.0 have been verified against the OOXML schem
 ## Key Milestones
 
 1. **Zero shared mutable state** across concurrent Node.js conversions.
-2. **SSRF & path traversal protection** enabled by default for remote and local images.
+2. **Host & path validation** enabled by default for remote and local images.
 3. **Byte-identical output** verified under \`--deterministic\` mode.
 
 > [!WARNING]

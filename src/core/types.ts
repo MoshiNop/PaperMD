@@ -47,6 +47,25 @@ export interface ImageResolver {
   ): Promise<MarkdownImageItem | null>;
 }
 
+export type DiagramFormat = 'mermaid' | 'graphviz' | 'svg';
+
+export interface DiagramOptions {
+  /** Enable rendering fenced diagram blocks (Mermaid, Graphviz DOT, SVG) into images (default: true) */
+  enabled?: boolean;
+  /** Mermaid color theme */
+  theme?: 'default' | 'neutral' | 'forest' | 'dark' | 'base';
+  /** Rasterization scale factor for crisp high-DPI diagrams (default: 2) */
+  scale?: number;
+}
+
+export interface DiagramRenderer {
+  render(
+    code: string,
+    format: DiagramFormat,
+    options?: DiagramOptions,
+  ): Promise<MarkdownImageItem | null>;
+}
+
 export type ThemePresetName = 'default' | 'academic' | 'report' | 'minimal';
 
 export interface IMarkdownTheme {
@@ -228,7 +247,9 @@ export interface PaperMdWarning {
     | 'UNKNOWN_NODE'
     | 'FRONTMATTER_ERROR'
     | 'REFERENCE_DOC_ERROR'
-    | 'SVG_FALLBACK';
+    | 'SVG_FALLBACK'
+    | 'DIAGRAM_RENDER_ERROR'
+    | 'DIAGRAM_FALLBACK';
   message: string;
   detail?: string;
 }
@@ -281,6 +302,11 @@ export interface MarkdownDocxOptions {
 
   /** Math rendering options */
   math?: MathOptions;
+
+  /** Diagram rendering options (Mermaid, Graphviz DOT, SVG) */
+  diagrams?: boolean | DiagramOptions;
+  /** Custom diagram renderer (defaults to built-in browser renderer in browser environments) */
+  diagramRenderer?: DiagramRenderer;
 
   /** Skip all image processing */
   ignoreImage?: boolean;
@@ -372,12 +398,19 @@ export interface IrFootnoteDef {
   blocks: IrBlock[];
 }
 
+export interface IrDiagramSource {
+  id: string;
+  format: DiagramFormat;
+  value: string;
+}
+
 export interface IrDocument {
   frontmatter: IrFrontmatter;
   blocks: IrBlock[];
   footnotes: IrFootnoteDef[];
   bookmarks: Map<string, IrHeadingBookmark>;
   imageSources: ImageTokenLike[];
+  diagrams: IrDiagramSource[];
   warnings: PaperMdWarning[];
   detectedLang?: string;
   detectedDir: 'ltr' | 'rtl';
@@ -390,6 +423,7 @@ export type IrBlock =
   | { type: 'heading'; depth: 1 | 2 | 3 | 4 | 5 | 6; slug: string; children: IrInline[]; dir?: 'ltr' | 'rtl' }
   | { type: 'paragraph'; children: IrInline[]; align?: 'left' | 'center' | 'right' | 'justify'; dir?: 'ltr' | 'rtl' }
   | { type: 'code'; lang?: string; meta?: string; value: string; lineNumbers?: boolean }
+  | { type: 'diagram'; id: string; format: DiagramFormat; value: string }
   | { type: 'mathBlock'; value: string }
   | { type: 'blockquote'; children: IrBlock[]; dir?: 'ltr' | 'rtl' }
   | { type: 'alert'; alertType: AlertType; title: string; children: IrBlock[] }

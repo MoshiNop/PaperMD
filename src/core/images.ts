@@ -186,8 +186,8 @@ export function parseImageTitleSize(
   isExplicitSize: boolean;
 } {
   const title = token.title?.trim();
-  const match = title ? title.match(/^(\d+%?)x(\d+%?)$/) : null;
-  if (!match) {
+  const match = title ? title.match(/^(\d+%?|auto)x(\d+%?|auto)$/i) : null;
+  if (!match || (match[1].toLowerCase() === 'auto' && match[2].toLowerCase() === 'auto')) {
     return {
       width: image.width,
       height: image.height,
@@ -196,16 +196,34 @@ export function parseImageTitleSize(
     };
   }
 
-  const width = match[1].endsWith('%')
-    ? Math.round((parseInt(match[1], 10) / 100) * image.width)
-    : parseInt(match[1], 10);
-  const height = match[2].endsWith('%')
-    ? Math.round((parseInt(match[2], 10) / 100) * image.height)
-    : parseInt(match[2], 10);
+  const rawW = match[1].toLowerCase();
+  const rawH = match[2].toLowerCase();
+
+  let width: number;
+  let height: number;
+
+  if (rawW === 'auto') {
+    height = rawH.endsWith('%')
+      ? Math.round((parseInt(rawH, 10) / 100) * image.height)
+      : parseInt(rawH, 10);
+    width = image.height > 0 ? Math.round((height / image.height) * image.width) : height;
+  } else if (rawH === 'auto') {
+    width = rawW.endsWith('%')
+      ? Math.round((parseInt(rawW, 10) / 100) * image.width)
+      : parseInt(rawW, 10);
+    height = image.width > 0 ? Math.round((width / image.width) * image.height) : width;
+  } else {
+    width = rawW.endsWith('%')
+      ? Math.round((parseInt(rawW, 10) / 100) * image.width)
+      : parseInt(rawW, 10);
+    height = rawH.endsWith('%')
+      ? Math.round((parseInt(rawH, 10) / 100) * image.height)
+      : parseInt(rawH, 10);
+  }
 
   return {
-    width,
-    height,
+    width: Math.max(1, width),
+    height: Math.max(1, height),
     title: '',
     isExplicitSize: true,
   };
@@ -257,6 +275,77 @@ export function decodeBase64ToUint8Array(b64: string): Uint8Array {
   return bytes;
 }
 
+/**
+ * Sniff actual image format directly from file magic bytes so extensionless URLs
+ * and CDN content-negotiation mismatches (e.g. WebP served on a .jpg URL) never break DOCX embedding.
+ */
+export function sniffImageFormat(bytes: Uint8Array): MarkdownImageType | 'webp' | 'svg' | null {
+  if (!bytes || bytes.length < 4) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'png';
+  }
+
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'jpg';
+  }
+
+  // GIF: GIF87a / GIF89a
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38
+  ) {
+    return 'gif';
+  }
+
+  // BMP: BM
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return 'bmp';
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'webp';
+  }
+
+  // SVG: XML or <svg tag within first 512 bytes
+  try {
+    const head = new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.length, 512))).trimStart();
+    if (/^(<\?xml[\s\S]*?)?<svg\b/i.test(head)) {
+      return 'svg';
+    }
+  } catch {
+    // Ignore decode errors on binary payloads
+  }
+
+  return null;
+}
+
 export function sniffImageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
   if (bytes.length < 24) return null;
   // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width@16, height@20 (big-endian)
@@ -277,25 +366,36 @@ export function sniffImageDimensions(bytes: Uint8Array): { width: number; height
       height: Math.abs(view.getInt32(22, true)),
     };
   }
-  // JPEG: scan SOF0/SOF2 markers
+  // JPEG: scan SOF0–SOF15 markers (handles 0xFF padding & standalone markers)
   if (bytes[0] === 0xff && bytes[1] === 0xd8) {
     let i = 2;
-    while (i + 9 < bytes.length) {
-      if (bytes[i] !== 0xff) break;
-      const marker = bytes[i + 1];
-      const len = (bytes[i + 2] << 8) | bytes[i + 3];
+    while (i + 3 < bytes.length) {
+      while (i < bytes.length && bytes[i] !== 0xff) i++;
+      while (i < bytes.length && bytes[i] === 0xff) i++;
+      if (i >= bytes.length) break;
+      const marker = bytes[i++];
+      // Standalone markers without length field (TEM, RST0-RST7, SOI, EOI)
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+        if (marker === 0xd9) break;
+        continue;
+      }
+      if (i + 1 >= bytes.length) break;
+      const len = (bytes[i] << 8) | bytes[i + 1];
       if (
         (marker >= 0xc0 && marker <= 0xc3) ||
         (marker >= 0xc5 && marker <= 0xc7) ||
         (marker >= 0xc9 && marker <= 0xcb) ||
         (marker >= 0xcd && marker <= 0xcf)
       ) {
-        const height = (bytes[i + 5] << 8) | bytes[i + 6];
-        const width = (bytes[i + 7] << 8) | bytes[i + 8];
-        return { width, height };
+        if (i + 6 < bytes.length) {
+          const height = (bytes[i + 3] << 8) | bytes[i + 4];
+          const width = (bytes[i + 5] << 8) | bytes[i + 6];
+          if (width > 0 && height > 0) return { width, height };
+        }
+        break;
       }
       if (len < 2) break;
-      i += 2 + len;
+      i += len;
     }
   }
   return null;
@@ -408,7 +508,7 @@ export function adaptImageAdapter(adapter: MarkdownImageAdapter): ImageResolver 
 // Browser Default ImageResolver (Fetch + Canvas WebP/SVG → PNG)
 // ============================================================
 
-async function rasterizeBlobToPngInBrowser(
+export async function rasterizeBlobToPngInBrowser(
   blob: Blob,
 ): Promise<{ data: Uint8Array; width: number; height: number } | null> {
   if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
@@ -452,29 +552,125 @@ async function rasterizeBlobToPngInBrowser(
   });
 }
 
+async function decodeImageDimensionsInBrowser(
+  blob: Blob,
+): Promise<{ width: number; height: number } | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const width = img.naturalWidth || img.width;
+      const height = img.naturalHeight || img.height;
+      URL.revokeObjectURL(url);
+      resolve(width > 0 && height > 0 ? { width, height } : null);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
+/**
+ * Decode any browser Blob into a DOCX-ready MarkdownImageItem, sniffing magic bytes
+ * so WebP/SVG and mismatched CDN extensions are always converted cleanly.
+ */
+export async function decodeBlobToImageItem(
+  blob: Blob,
+  srcHint: string,
+  mimeHint?: string | null,
+): Promise<MarkdownImageItem | null> {
+  const arrayBuf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(arrayBuf);
+  const sniffedExt = sniffImageFormat(bytes);
+  const headerExt = getImageExtension(srcHint, mimeHint || blob.type);
+  const ext = sniffedExt ?? headerExt;
+
+  if (!ext) {
+    // Handle modern browser-decodable formats like AVIF or ICO by rasterizing via Canvas → PNG
+    const candidateMime = (mimeHint || blob.type || '').toLowerCase();
+    if (candidateMime.startsWith('image/')) {
+      const rasterized = await rasterizeBlobToPngInBrowser(blob);
+      if (rasterized) {
+        return {
+          type: 'png',
+          data: rasterized.data,
+          width: rasterized.width,
+          height: rasterized.height,
+        };
+      }
+    }
+    return null;
+  }
+
+  if (ext === 'webp' || ext === 'svg') {
+    const typedBlob =
+      blob.type && blob.type !== 'application/octet-stream'
+        ? blob
+        : new Blob([bytes], { type: ext === 'svg' ? 'image/svg+xml' : 'image/webp' });
+    const rasterized = await rasterizeBlobToPngInBrowser(typedBlob);
+    if (rasterized) {
+      return {
+        type: 'png',
+        data: rasterized.data,
+        width: rasterized.width,
+        height: rasterized.height,
+      };
+    }
+    return null;
+  }
+
+  const dims =
+    sniffImageDimensions(bytes) ??
+    (await decodeImageDimensionsInBrowser(blob)) ?? { width: 300, height: 200 };
+
+  return {
+    type: ext,
+    data: bytes,
+    width: dims.width,
+    height: dims.height,
+  };
+}
+
+async function fetchWithCorsProxyFallback(
+  src: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  try {
+    const direct = await fetch(src, { signal, mode: 'cors' });
+    if (direct.ok) return direct;
+    // Retry via same-origin proxy on HTTP errors that may be referer/hotlink gated
+    if (typeof window !== 'undefined' && /^https?:/i.test(window.location.protocol)) {
+      const proxied = await fetch(`/api/image-proxy?url=${encodeURIComponent(src)}`, { signal });
+      if (proxied.ok) return proxied;
+    }
+    return direct;
+  } catch (err) {
+    // Most external image URLs block browser fetch() via CORS — transparently fall back to /api/image-proxy
+    if (typeof window !== 'undefined' && /^https?:/i.test(window.location.protocol)) {
+      const proxied = await fetch(`/api/image-proxy?url=${encodeURIComponent(src)}`, { signal });
+      return proxied;
+    }
+    throw err;
+  }
+}
+
 export const browserImageResolver: ImageResolver = {
   async resolve(src, _alt, _title, ctx): Promise<MarkdownImageItem | null> {
     if (!src) return null;
     if (ctx.cache?.has(src)) return ctx.cache.get(src) ?? null;
 
-    // Data URI (including SVG rasterization in browser)
+    // Data URI (including SVG & WebP rasterization in browser)
     if (isDataUri(src)) {
       try {
         const res = await fetch(src);
         const blob = await res.blob();
-        const ext = getImageExtension('', blob.type);
-        if (ext === 'svg' || ext === 'webp') {
-          const rasterized = await rasterizeBlobToPngInBrowser(blob);
-          if (rasterized) {
-            const item: MarkdownImageItem = {
-              type: 'png',
-              data: rasterized.data,
-              width: rasterized.width,
-              height: rasterized.height,
-            };
-            ctx.cache?.set(src, item);
-            return item;
-          }
+        const item = await decodeBlobToImageItem(blob, '', blob.type);
+        if (item) {
+          ctx.cache?.set(src, item);
+          return item;
         }
         const fallback = parseDataUriImage(src, ctx.warn);
         ctx.cache?.set(src, fallback);
@@ -508,7 +704,10 @@ export const browserImageResolver: ImageResolver = {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const response = await fetch(src, { signal: controller.signal });
+      const response = isHttpUrl(src)
+        ? await fetchWithCorsProxyFallback(src, controller.signal)
+        : await fetch(src, { signal: controller.signal });
+
       if (!response.ok) {
         ctx.warn?.({
           code: 'MISSING_IMAGE',
@@ -517,6 +716,7 @@ export const browserImageResolver: ImageResolver = {
         ctx.cache?.set(src, null);
         return null;
       }
+
       const blob = await response.blob();
       const maxBytes = ctx.security?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
       if (blob.size > maxBytes) {
@@ -530,41 +730,16 @@ export const browserImageResolver: ImageResolver = {
       }
 
       const mime = response.headers.get('content-type') || blob.type;
-      const ext = getImageExtension(src, mime);
-      if (!ext) {
+      const item = await decodeBlobToImageItem(blob, src, mime);
+      if (!item) {
         ctx.warn?.({
           code: 'MISSING_IMAGE',
-          message: `Unsupported image format for "${src}" (${mime})`,
+          message: `Unsupported image format for "${src}" (${mime || 'unknown'})`,
         });
         ctx.cache?.set(src, null);
         return null;
       }
 
-      if (ext === 'webp' || ext === 'svg') {
-        const rasterized = await rasterizeBlobToPngInBrowser(blob);
-        if (rasterized) {
-          const item: MarkdownImageItem = {
-            type: 'png',
-            data: rasterized.data,
-            width: rasterized.width,
-            height: rasterized.height,
-          };
-          ctx.cache?.set(src, item);
-          return item;
-        }
-        ctx.cache?.set(src, null);
-        return null;
-      }
-
-      const arrayBuf = await blob.arrayBuffer();
-      const bytes = new Uint8Array(arrayBuf);
-      const dims = sniffImageDimensions(bytes) ?? { width: 300, height: 200 };
-      const item: MarkdownImageItem = {
-        type: ext,
-        data: bytes,
-        width: dims.width,
-        height: dims.height,
-      };
       ctx.cache?.set(src, item);
       return item;
     } catch (err) {

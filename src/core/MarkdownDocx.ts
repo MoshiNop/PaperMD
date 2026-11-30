@@ -6,10 +6,13 @@ import { parseMarkdownToIr } from './parser';
 import { createDocumentStyle, createNumberingConfig, styles as defaultStyles } from './styles';
 import { resolveTheme } from './themes';
 import {
+  type DiagramOptions,
+  type DiagramRenderer,
   type EmitterContextLike,
   type ImageResolver,
   type ImageTokenLike,
   type IrBlock,
+  type IrDiagramSource,
   type IrDocument,
   type IrInline,
   type MarkdownDocxOptions,
@@ -29,6 +32,7 @@ export class MarkdownDocx {
   };
 
   public static defaultImageResolver: ImageResolver = browserImageResolver;
+  public static defaultDiagramRenderer: DiagramRenderer | null = null;
 
   /**
    * Standard convert helper.
@@ -54,6 +58,7 @@ export class MarkdownDocx {
   public readonly numbering = createNumberingConfig();
 
   protected _imageStore = new Map<string, MarkdownImageItem | null>();
+  protected _diagramStore = new Map<string, MarkdownImageItem | null>();
   protected _ir: IrDocument | null = null;
   protected _blockRender = new Map<
     string,
@@ -170,6 +175,65 @@ export class MarkdownDocx {
     );
   }
 
+  protected getDiagramRenderer(): DiagramRenderer | null {
+    if (this.options.diagramRenderer) return this.options.diagramRenderer;
+    return MarkdownDocx.defaultDiagramRenderer;
+  }
+
+  protected async resolveAllDiagrams(diagrams: IrDiagramSource[]): Promise<void> {
+    this._diagramStore.clear();
+    if (diagrams.length === 0) return;
+
+    const diagramsEnabled =
+      this.options.diagrams === false
+        ? false
+        : typeof this.options.diagrams === 'object'
+          ? this.options.diagrams.enabled !== false
+          : true;
+
+    if (!diagramsEnabled) return;
+
+    const renderer = this.getDiagramRenderer();
+    if (!renderer) {
+      for (const d of diagrams) {
+        const w: PaperMdWarning = {
+          code: 'DIAGRAM_FALLBACK',
+          message: `No diagram renderer available for ${d.format} block; preserved source code`,
+        };
+        this.warnings.push(w);
+        this.options.onWarning?.(w);
+      }
+      return;
+    }
+
+    const diagramOpts: DiagramOptions =
+      typeof this.options.diagrams === 'object' ? this.options.diagrams : { enabled: true };
+
+    for (const d of diagrams) {
+      try {
+        const rendered = await renderer.render(d.value, d.format, diagramOpts);
+        this._diagramStore.set(d.id, rendered);
+        if (!rendered) {
+          const w: PaperMdWarning = {
+            code: 'DIAGRAM_FALLBACK',
+            message: `Diagram renderer returned empty image for ${d.format} block; preserved source code`,
+          };
+          this.warnings.push(w);
+          this.options.onWarning?.(w);
+        }
+      } catch (err) {
+        this._diagramStore.set(d.id, null);
+        const w: PaperMdWarning = {
+          code: 'DIAGRAM_RENDER_ERROR',
+          message: `Could not render ${d.format} diagram; preserved source code`,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+        this.warnings.push(w);
+        this.options.onWarning?.(w);
+      }
+    }
+  }
+
   public async toDocument(docOverrides?: Omit<IPropertiesOptions, 'sections'>): Promise<Document> {
     this.warnings.length = 0;
     const ir = parseMarkdownToIr(this.markdown, this.options);
@@ -180,7 +244,10 @@ export class MarkdownDocx {
       this.options.onWarning?.(w);
     }
 
-    await this.resolveAllImages(ir.imageSources);
+    await Promise.all([
+      this.resolveAllImages(ir.imageSources),
+      this.resolveAllDiagrams(ir.diagrams),
+    ]);
 
     const doc = emitDocumentFromIr(
       ir,
@@ -189,6 +256,7 @@ export class MarkdownDocx {
       this._blockRender,
       this._inlineRender,
       docOverrides,
+      this._diagramStore,
     );
 
     if (this.options.strict && this.warnings.length > 0) {

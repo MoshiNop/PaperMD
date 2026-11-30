@@ -16,6 +16,7 @@ import {
   parseDataUriImage,
   parseSvgDimensions,
   sniffImageDimensions,
+  sniffImageFormat,
   validateRemoteImageUrl,
 } from '../images';
 import type {
@@ -74,7 +75,7 @@ async function assertResolvedHostSafe(
   return { ok: true };
 }
 
-async function fetchRemoteBufferSecure(
+export async function fetchRemoteBufferSecure(
   rawUrl: string,
   security?: SecurityOptions,
   redirectCount = 0,
@@ -101,7 +102,13 @@ async function fetchRemoteBufferSecure(
     const client = check.url.protocol === 'https:' ? https : http;
     const req = client.get(
       check.url.toString(),
-      { timeout: timeoutMs, headers: { 'User-Agent': 'PaperMD/1.0' } },
+      {
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': 'PaperMD/1.0',
+          Accept: 'image/png,image/jpeg,image/gif,image/bmp,image/webp,image/svg+xml,*/*;q=0.5',
+        },
+      },
       (res) => {
         const status = res.statusCode ?? 0;
 
@@ -218,7 +225,9 @@ export const nodeImageResolver: ImageResolver = {
         buffer = await fs.readFile(safe.fullPath);
       }
 
-      const ext = getImageExtension(src, contentType);
+      const rawBytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      const sniffedExt = sniffImageFormat(rawBytes);
+      const ext = sniffedExt ?? getImageExtension(src, contentType);
 
       if (ext === 'svg') {
         const dims = parseSvgDimensions(buffer.toString('utf8'));
@@ -246,14 +255,14 @@ export const nodeImageResolver: ImageResolver = {
         height = info.height ?? 0;
         if (info.type) detectedType = info.type;
       } catch {
-        const sniffed = sniffImageDimensions(new Uint8Array(buffer));
+        const sniffed = sniffImageDimensions(rawBytes);
         if (sniffed) {
           width = sniffed.width;
           height = sniffed.height;
         }
       }
 
-      const finalExt = getImageExtension(src, detectedType || contentType);
+      const finalExt = sniffedExt ?? getImageExtension(src, detectedType || contentType);
       if (!finalExt || finalExt === 'webp' || finalExt === 'svg') {
         ctx.warn?.({
           code: 'MISSING_IMAGE',
