@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://papermd.dev/schemas/papermd-config.schema.json",
+  "title": "PaperMD Configuration",
+  "description": "Configuration schema for PaperMD.",
+  "type": "object",
+  "properties": {
+    "preset": {
+      "type": "string",
+      "enum": ["default", "academic", "report", "minimal"],
+      "default": "default",
+      "description": "Built-in theme preset."
+    },
+    "ignoreImage": { "type": "boolean", "default": false },
+    "ignoreFootnote": { "type": "boolean", "default": false },
+    "ignoreHtml": { "type": "boolean", "default": false },
+    "htmlMode": { "type": "string", "enum": ["safe", "literal", "ignore"], "default": "safe" },
+    "gfm": { "type": "boolean", "default": true },
+    "breaks": { "type": "boolean", "default": false },
+    "pedantic": { "type": "boolean", "default": false },
+    "footnoteMode": { "type": "string", "enum": ["footnotes", "endnotes"], "default": "footnotes" },
+    "numberFiguresAndTables": { "type": "boolean", "default": false },
+    "emojiShortcodes": { "type": "boolean", "default": false },
+    "smartTypography": { "type": "boolean", "default": false },
+    "landscapeWideTables": { "oneOf": [{ "type": "boolean" }, { "type": "integer", "minimum": 2 }], "default": false },
+    "deterministic": { "type": "boolean", "default": false },
+    "strict": { "type": "boolean", "default": false },
+    "lang": { "type": "string" },
+    "dir": { "type": "string", "enum": ["ltr", "rtl", "auto"], "default": "auto" },
+    "math": {
+      "type": "object",
+      "properties": {
+        "engine": { "type": "string", "enum": ["katex", "builtin"], "default": "katex" },
+        "libreOfficeCompat": { "type": "boolean", "default": false },
+        "katexOptions": { "type": "object" }
+      }
+    },
+    "codeHighlight": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "lineNumbers": { "type": "boolean", "default": false },
+            "wrapLines": { "type": "boolean", "default": true },
+            "maxLineLength": { "type": "integer", "minimum": 40, "default": 92 }
+          }
+        }
+      ],
+      "default": true
+    },
+    "toc": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "title": { "type": "string", "default": "Table of Contents" },
+            "maxDepth": { "type": "integer", "minimum": 1, "maximum": 6, "default": 3 },
+            "updateOnOpen": { "type": "boolean", "default": true },
+            "pageBreakAfter": { "type": "boolean", "default": false }
+          }
+        }
+      ]
+    },
+    "page": {
+      "type": "object",
+      "properties": {
+        "size": { "type": "string", "enum": ["A4", "Letter", "Legal", "A5", "Custom"], "default": "A4" },
+        "width": { "oneOf": [{ "type": "number" }, { "type": "string" }] },
+        "height": { "oneOf": [{ "type": "number" }, { "type": "string" }] },
+        "orientation": { "type": "string", "enum": ["portrait", "landscape"], "default": "portrait" },
+        "differentFirstPage": { "type": "boolean", "default": false },
+        "header": {
+          "type": "object",
+          "properties": {
+            "left": { "type": "string" },
+            "center": { "type": "string" },
+            "right": { "type": "string" },
+            "firstPage": { "type": "string" },
+            "showPageNumbers": { "type": "boolean" }
+          }
+        },
+        "footer": {
+          "type": "object",
+          "properties": {
+            "left": { "type": "string" },
+            "center": { "type": "string" },
+            "right": { "type": "string" },
+            "firstPage": { "type": "string" },
+            "pageNumbers": { "oneOf": [{ "type": "boolean" }, { "enum": ["x-of-y", "x"] }] }
+          }
+        }
+      }
+    },
+    "theme": {
+      "type": "object",
+      "properties": {
+        "heading1": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "2F5597" },
+        "heading2": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "5B9BD5" },
+        "heading3": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "44546A" },
+        "heading4": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "44546A" },
+        "heading5": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "44546A" },
+        "heading6": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "44546A" },
+        "link": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "0563C1" },
+        "code": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "032F62" },
+        "codespan": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "70AD47" },
+        "codeBackground": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "f6f6f7" },
+        "blockquote": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "666666" },
+        "blockquoteBackground": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "F9F9F9" },
+        "del": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "FF0000" },
+        "hr": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "D9D9D9" },
+        "html": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "4472C4" },
+        "tag": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "ED7D31" },
+        "border": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "A5A5A5" },
+        "tableHeaderBackground": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "F2F2F2" },
+        "tableBandedRowBackground": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$" },
+        "bodyColor": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$" },
+        "heading1Size": { "type": "number", "default": 18 },
+        "heading2Size": { "type": "number", "default": 16 },
+        "heading3Size": { "type": "number", "default": 14 },
+        "heading4Size": { "type": "number", "default": 13 },
+        "heading5Size": { "type": "number", "default": 12 },
+        "heading6Size": { "type": "number", "default": 12 },
+        "bodySize": { "type": "number", "default": 12 },
+        "codeSize": { "type": "number", "default": 11 },
+        "spaceSize": { "type": "number", "default": 6 },
+        "lineSpacing": { "type": "number", "default": 1.0 },
+        "linkUnderline": { "type": "boolean", "default": true },
+        "margin": { "oneOf": [{ "type": "number" }, { "type": "string" }, { "type": "null" }] },
+        "marginTop": { "oneOf": [{ "type": "number" }, { "type": "string" }, { "type": "null" }] },
+        "marginRight": { "oneOf": [{ "type": "number" }, { "type": "string" }, { "type": "null" }] },
+        "marginBottom": { "oneOf": [{ "type": "number" }, { "type": "string" }, { "type": "null" }] },
+        "marginLeft": { "oneOf": [{ "type": "number" }, { "type": "string" }, { "type": "null" }] },
+        "collapseEmptyLines": { "type": "boolean", "default": false },
+        "bodyFont": { "type": "string" },
+        "headingFont": { "type": "string" },
+        "codeFont": { "type": "string" },
+        "blockquoteFont": { "type": "string" },
+        "csFont": { "type": "string" },
+        "eastAsiaFont": { "type": "string" },
+        "imageHorizontalAlign": { "type": "string", "enum": ["left", "center", "right"], "default": "left" },
+        "imageDefaultSize": { "type": "string", "enum": ["actual", "auto", "fit"], "default": "actual" }
+      }
+    }
+  }
+}

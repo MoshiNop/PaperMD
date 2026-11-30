@@ -1,0 +1,53 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    margin: 0;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, textarea.editor-mono, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Clean docx-preview page canvas styling inside the live DOCX pane */
+.papermd-docx-stage .docx-wrapper {
+  background: transparent !important;
+  padding: 24px 16px !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+
+.papermd-docx-stage .docx-wrapper > section.docx {
+  background: #ffffff !important;
+  color: #111827 !important;
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.06) !important;
+  border-radius: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.dark .papermd-docx-stage .docx-wrapper > section.docx {
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08) !important;
+}
+
+.papermd-docx-stage .docx-wrapper table {
+  max-width: 100% !important;
+  table-layout: auto;
+  box-sizing: border-box;
+}
+

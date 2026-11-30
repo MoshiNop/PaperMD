@@ -1,0 +1,57 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build & distribution outputs
+dist/
+dist-lib/
+build/
+out/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & runtime caches
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.cache/
+.vite/
+.vitest/
+coverage/
+
+# Test, browser automation & packaging artifacts
+.playwright-cli/
+playwright-report/
+test-results/
+*.tgz
+*.docx
+!examples/**/*.docx
+
+# Development notes, scratch docs & workspace metadata (never commit)
+.aistudio/
+metadata.json
+docs/
+skills/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+NOTICE
+*.local.md
+tmp/
+temp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
