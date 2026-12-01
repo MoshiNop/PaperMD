@@ -23,13 +23,18 @@
 }
 
 /* Clean docx-preview page canvas styling inside the live DOCX pane */
+.papermd-docx-stage {
+  overflow-anchor: none;
+}
+
 .papermd-docx-stage .docx-wrapper {
   background: transparent !important;
-  padding: 24px 16px !important;
+  padding: 16px 0 24px !important;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 20px;
+  gap: 18px;
+  width: max-content;
 }
 
 .papermd-docx-stage .docx-wrapper > section.docx {
@@ -37,12 +42,20 @@
   color: #111827 !important;
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.06) !important;
   border-radius: 2px;
-  max-width: 100%;
-  overflow-x: auto;
+  margin-bottom: 0 !important;
 }
 
 .dark .papermd-docx-stage .docx-wrapper > section.docx {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08) !important;
+}
+
+/* Hide scrollbars cleanly on horizontal touch toolbars */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 .papermd-docx-stage .docx-wrapper table {

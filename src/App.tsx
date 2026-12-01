@@ -3,7 +3,9 @@ import {
   Bold,
   Code,
   Download,
+  Eye,
   FileCode2,
+  FilePenLine,
   Heading2,
   ImagePlus,
   Italic,
@@ -37,6 +39,7 @@ import {
   browserImageResolver,
   decodeBlobToImageItem,
   MarkdownDocx,
+  parseMarkdownToIr,
 } from './core/entry-browser';
 import type {
   ImageResolver,
@@ -46,9 +49,20 @@ import type {
 } from './core/types';
 import { PLAYGROUND_SAMPLES } from './data/samples';
 import {
+  computeOnboardingFingerprint,
+  hydrateCachesFromOnboardingDocx,
+  preloadOnboardingBundle,
+} from './utils/onboardingCache';
+import {
   extractMathExpressionsFromIr,
   type PreviewMathExpression,
 } from './utils/previewMath';
+import { DEFAULT_PREVIEW_ZOOM } from './utils/previewScale';
+
+// Start fetching the pre-baked onboarding DOCX bundle immediately before React mounts
+if (typeof window !== 'undefined') {
+  void preloadOnboardingBundle();
+}
 
 type MobileView = 'editor' | 'preview' | 'settings';
 
@@ -86,6 +100,7 @@ export default function App() {
   const initialSample = PLAYGROUND_SAMPLES[0];
 
   const [selectedSampleId, setSelectedSampleId] = useState(initialSample.id);
+  const [documentSwitchSeq, setDocumentSwitchSeq] = useState(0);
   const [markdown, setMarkdown] = useState(initialSample.markdown);
   const [fileName, setFileName] = useState('papermd-document');
   const [options, setOptions] = useState<MarkdownDocxOptions>({
@@ -102,7 +117,7 @@ export default function App() {
   const [convertError, setConvertError] = useState<string | null>(null);
   const [isRendering, setIsRendering] = useState(false);
 
-  const [zoom, setZoom] = useState(85);
+  const [zoom, setZoom] = useState(DEFAULT_PREVIEW_ZOOM);
   // Minimized by default on full window for maximum editor + preview room
   const [showInspector, setShowInspector] = useState(false);
   const [showConfigModal, setShowConfigModal] = useState(false);
@@ -119,10 +134,14 @@ export default function App() {
 
   // Local uploaded/pasted/dropped image assets (asset:// URI → decoded MarkdownImageItem)
   const imageAssetsRef = useRef<Map<string, MarkdownImageItem>>(new Map());
+  // Persistent in-memory image cache so repeated edits never re-fetch or re-decode images
+  const imageCacheRef = useRef<Map<string, MarkdownImageItem>>(new Map());
   const assetCounterRef = useRef(0);
   const [assetVersion, setAssetVersion] = useState(0);
 
   const renderSeqRef = useRef(0);
+  const immediateRenderRef = useRef(true);
+  const hydratedOnboardingRef = useRef(false);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -143,7 +162,7 @@ export default function App() {
     else root.classList.remove('dark');
   }, [darkMode]);
 
-  // Combined image resolver: resolves local asset:// attachments first, then browserImageResolver (direct CORS + /api/image-proxy)
+  // Combined image resolver: resolves local asset:// attachments first, then cached/remote images
   const playgroundImageResolver = useMemo<ImageResolver>(
     () => ({
       async resolve(src, alt, title, ctx) {
@@ -156,19 +175,89 @@ export default function App() {
           });
           return null;
         }
-        return browserImageResolver.resolve(src, alt, title, ctx);
+        const cached = imageCacheRef.current.get(src);
+        if (cached) return cached;
+        const resolved = await browserImageResolver.resolve(src, alt, title, ctx);
+        if (resolved) {
+          if (imageCacheRef.current.size >= 60) {
+            const oldestKey = imageCacheRef.current.keys().next().value;
+            if (oldestKey !== undefined) imageCacheRef.current.delete(oldestKey);
+          }
+          imageCacheRef.current.set(src, resolved);
+        }
+        return resolved;
       },
     }),
     [],
   );
 
-  // Debounced client-side Markdown → DOCX compilation
+  // Client-side Markdown → DOCX compilation (instant on initial load & sample switch, snappy debounce while typing)
   useEffect(() => {
     const seq = ++renderSeqRef.current;
-    setIsRendering(true);
+    const isImmediate = immediateRenderRef.current;
+    immediateRenderRef.current = false;
 
-    const timer = setTimeout(async () => {
+    let spinnerTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearSpinnerTimer = () => {
+      if (spinnerTimer !== null) {
+        clearTimeout(spinnerTimer);
+        spinnerTimer = null;
+      }
+    };
+
+    const runConversion = async () => {
+      // Only show subtle "Updating" indicator if conversion takes longer than 260ms
+      spinnerTimer = setTimeout(() => {
+        if (seq === renderSeqRef.current) {
+          setIsRendering(true);
+        }
+      }, 260);
+
       try {
+        // Fast path: serve pre-baked onboarding .docx when Markdown + options match its fingerprint
+        if (assetVersion === 0) {
+          const prebaked = await preloadOnboardingBundle();
+          if (seq !== renderSeqRef.current) return;
+          if (
+            prebaked &&
+            prebaked.manifest.fingerprint === computeOnboardingFingerprint(markdown, options)
+          ) {
+            const ir = parseMarkdownToIr(markdown, options);
+            setMathExpressions(extractMathExpressionsFromIr(ir, options.ignoreFootnote));
+            setDocxBytes(prebaked.bytes);
+            setWarnings([]);
+            setShowWarnings(false);
+            setConvertError(null);
+            clearSpinnerTimer();
+            setIsRendering(false);
+
+            // Hydrate diagram & image caches during idle time from the already-downloaded .docx
+            if (!hydratedOnboardingRef.current) {
+              hydratedOnboardingRef.current = true;
+              const hydrate = () => {
+                void hydrateCachesFromOnboardingDocx(
+                  prebaked.bytes,
+                  prebaked.manifest,
+                  markdown,
+                  options,
+                  imageCacheRef.current,
+                ).catch(() => {
+                  hydratedOnboardingRef.current = false;
+                });
+              };
+              const ric = (
+                window as Window & {
+                  requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+                }
+              ).requestIdleCallback;
+              if (ric) ric(hydrate, { timeout: 600 });
+              else setTimeout(hydrate, 80);
+            }
+            return;
+          }
+        }
+
         const converter = new MarkdownDocx(markdown, {
           ...options,
           deterministic: false,
@@ -187,13 +276,28 @@ export default function App() {
         if (seq !== renderSeqRef.current) return;
         setConvertError(err instanceof Error ? err.message : String(err));
       } finally {
+        clearSpinnerTimer();
         if (seq === renderSeqRef.current) {
           setIsRendering(false);
         }
       }
-    }, 180);
+    };
 
-    return () => clearTimeout(timer);
+    if (isImmediate) {
+      void runConversion();
+      return () => {
+        clearSpinnerTimer();
+      };
+    }
+
+    const timer = setTimeout(() => {
+      void runConversion();
+    }, 110);
+
+    return () => {
+      clearTimeout(timer);
+      clearSpinnerTimer();
+    };
   }, [markdown, options, assetVersion, playgroundImageResolver]);
 
   // Split divider pointer drag handling
@@ -270,7 +374,9 @@ export default function App() {
   const handleSampleSelect = (sampleId: string) => {
     const sample = PLAYGROUND_SAMPLES.find((s) => s.id === sampleId);
     if (!sample) return;
+    immediateRenderRef.current = true;
     setSelectedSampleId(sample.id);
+    setDocumentSwitchSeq((n) => n + 1);
     setMarkdown(sample.markdown);
     setFileName(sample.id);
     setOptions({
@@ -325,6 +431,7 @@ export default function App() {
     setMarkdown(text);
     setFileName(file.name.replace(/\.(md|markdown|txt)$/i, '') || 'document');
     setSelectedSampleId('custom');
+    setDocumentSwitchSeq((n) => n + 1);
   };
 
   const handleFileInputChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -394,21 +501,21 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="h-[100dvh] flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Top Bar — Clean 3-Zone Contract */}
-      <header className="h-14 px-4 lg:px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-6 shrink-0">
+      <header className="h-12 sm:h-14 px-3 sm:px-4 lg:px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-3 sm:gap-6 shrink-0">
         {/* Zone 1: Brand wordmark + simple logo */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
           <PaperMdLogo />
-          <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+          <span className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
             PaperMD
           </span>
         </div>
 
-        {/* Zone 2: Sample switcher (single-line text links on desktop) */}
+        {/* Zone 2: Sample switcher (single-line text links on tablet & desktop) */}
         <nav
           aria-label="Sample documents"
-          className="hidden md:flex items-center gap-5 text-sm font-medium"
+          className="hidden md:flex items-center gap-4 lg:gap-5 text-sm font-medium overflow-x-auto no-scrollbar"
         >
           {PLAYGROUND_SAMPLES.map((sample) => (
             <button
@@ -427,7 +534,7 @@ export default function App() {
         </nav>
 
         {/* Zone 3: Primary Export Action + quiet utility triggers */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setShowConfigModal(true)}
@@ -460,7 +567,7 @@ export default function App() {
             onClick={() => setDarkMode((d) => !d)}
             aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
             title={darkMode ? 'Light mode' : 'Dark mode'}
-            className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
           >
             {darkMode ? (
               <Sun className="w-4 h-4" aria-hidden="true" />
@@ -473,59 +580,14 @@ export default function App() {
             type="button"
             onClick={handleDownloadDocx}
             title="Download .docx (Ctrl/Cmd + S)"
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 hover:bg-blue-800 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 h-9 text-xs font-semibold rounded-lg bg-blue-700 hover:bg-blue-800 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
-            Download .docx
+            <span className="sm:hidden">Export</span>
+            <span className="hidden sm:inline">Download .docx</span>
           </button>
         </div>
       </header>
-
-      {/* Mobile View Switcher (< lg) */}
-      <div className="flex lg:hidden items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0">
-        <div
-          role="tablist"
-          aria-label="Workspace view"
-          className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg flex-1"
-        >
-          {(
-            [
-              { id: 'editor', label: 'Markdown' },
-              { id: 'preview', label: 'Preview' },
-              { id: 'settings', label: 'Settings' },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={mobileView === tab.id}
-              onClick={() => setMobileView(tab.id)}
-              className={`px-1.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                mobileView === tab.id
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        <select
-          aria-label="Choose sample document"
-          value={selectedSampleId}
-          onChange={(e) => handleSampleSelect(e.target.value)}
-          className="md:hidden max-w-[116px] truncate px-2 py-1.5 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-        >
-          {PLAYGROUND_SAMPLES.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.label}
-            </option>
-          ))}
-          {selectedSampleId === 'custom' && <option value="custom">Uploaded File</option>}
-        </select>
-      </div>
 
       {/* Main Workspace: Adjustable Split Panes + Collapsible Right Inspector */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
@@ -555,12 +617,28 @@ export default function App() {
             }`}
           >
             {/* Editor Header Bar */}
-            <div className="flex items-center justify-between gap-2 px-4 h-11 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 relative">
+            <div className="flex items-center justify-between gap-2 px-3 sm:px-4 h-11 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 relative">
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
-                <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                <select
+                  aria-label="Choose sample document"
+                  value={selectedSampleId}
+                  onChange={(e) => handleSampleSelect(e.target.value)}
+                  className="md:hidden max-w-[138px] truncate px-2 py-1 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  {PLAYGROUND_SAMPLES.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.label}
+                    </option>
+                  ))}
+                  {selectedSampleId === 'custom' && <option value="custom">Uploaded File</option>}
+                </select>
+                <span className="hidden md:inline font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                   Markdown
                 </span>
-                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                <span
+                  aria-hidden="true"
+                  className="hidden md:inline text-slate-300 dark:text-slate-700"
+                >
                   ·
                 </span>
                 <span className="tabular-nums whitespace-nowrap">
@@ -605,7 +683,7 @@ export default function App() {
                   <span className="text-slate-400 dark:text-slate-500 select-none">.docx</span>
                 </div>
 
-                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors whitespace-nowrap">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors whitespace-nowrap">
                   <Upload className="w-3.5 h-3.5" aria-hidden="true" />
                   Open .md
                   <input
@@ -658,14 +736,14 @@ export default function App() {
             <div
               role="toolbar"
               aria-label="Markdown formatting tools"
-              className="flex items-center gap-0.5 px-3 py-1.5 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-900/50 overflow-x-auto shrink-0"
+              className="flex items-center gap-0.5 px-2.5 sm:px-3 py-1 sm:py-1.5 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-900/50 overflow-x-auto no-scrollbar shrink-0"
             >
               <button
                 type="button"
                 onClick={() => insertAtCursor('\n## ', '\n', 'Heading')}
                 title="Insert Heading"
                 aria-label="Insert Heading"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <Heading2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -674,7 +752,7 @@ export default function App() {
                 onClick={() => insertAtCursor('**', '**', 'bold text')}
                 title="Bold"
                 aria-label="Bold"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <Bold className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -683,7 +761,7 @@ export default function App() {
                 onClick={() => insertAtCursor('*', '*', 'italic text')}
                 title="Italic"
                 aria-label="Italic"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <Italic className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -692,17 +770,17 @@ export default function App() {
                 onClick={() => insertAtCursor('`', '`', 'code')}
                 title="Inline Code"
                 aria-label="Inline Code"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <Code className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
-              <span className="h-3.5 w-px bg-slate-200 dark:bg-slate-700 mx-1" aria-hidden="true" />
+              <span className="h-3.5 w-px bg-slate-200 dark:bg-slate-700 mx-1 shrink-0" aria-hidden="true" />
               <button
                 type="button"
                 onClick={() => insertAtCursor('[', '](https://example.com)', 'link text')}
                 title="Insert Link"
                 aria-label="Insert Link"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -711,7 +789,7 @@ export default function App() {
                 onClick={() => imageInputRef.current?.click()}
                 title="Embed local image (PNG, JPG, WebP, GIF, SVG)"
                 aria-label="Embed local image"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                className="min-h-[36px] sm:min-h-0 inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Image</span>
@@ -735,7 +813,7 @@ export default function App() {
                 }
                 title="Insert Table"
                 aria-label="Insert Table"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <Table2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -744,7 +822,7 @@ export default function App() {
                 onClick={() => insertAtCursor('\n$$\n', '\n$$\n', 'E = mc^2')}
                 title="Insert Math Equation"
                 aria-label="Insert Math Equation"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <Sigma className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -757,7 +835,7 @@ export default function App() {
                 }
                 title="Insert Mermaid Diagram"
                 aria-label="Insert Mermaid Diagram"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <Workflow className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -766,7 +844,7 @@ export default function App() {
                 onClick={() => insertAtCursor('\n<!-- pagebreak -->\n')}
                 title="Insert Page Break"
                 aria-label="Insert Page Break"
-                className="p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               >
                 <SeparatorHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
@@ -780,7 +858,7 @@ export default function App() {
               onPaste={handlePaste}
               spellCheck={false}
               placeholder="Write or paste Markdown here, drop a .md file, or paste/drop images..."
-              className="editor-mono flex-1 w-full p-5 bg-white dark:bg-slate-950 text-[13px] leading-6 text-slate-800 dark:text-slate-200 focus:outline-none resize-none"
+              className="editor-mono flex-1 w-full p-3.5 sm:p-5 bg-white dark:bg-slate-950 text-[15px] sm:text-[13px] leading-6 text-slate-800 dark:text-slate-200 focus:outline-none resize-none"
             />
 
             {isDragOver && (
@@ -829,6 +907,7 @@ export default function App() {
           >
             <DocxPreviewPane
               docxBytes={docxBytes}
+              documentKey={`${selectedSampleId}:${documentSwitchSeq}`}
               mathExpressions={mathExpressions}
               mathEngine={options.math?.engine ?? 'katex'}
               libreOfficeCompat={!!options.math?.libreOfficeCompat}
@@ -846,9 +925,9 @@ export default function App() {
         <div
           className={`${
             mobileView === 'settings'
-              ? 'block w-full lg:w-[304px] shrink-0'
+              ? 'block w-full lg:w-[304px] shrink-0 min-h-0'
               : showInspector
-                ? 'hidden lg:block lg:w-[304px] shrink-0'
+                ? 'hidden lg:block lg:w-[304px] shrink-0 min-h-0'
                 : 'hidden'
           }`}
         >
@@ -862,9 +941,46 @@ export default function App() {
                 theme: {},
               })
             }
+            fileName={fileName}
+            onFileNameChange={setFileName}
+            onOpenConfigJson={() => setShowConfigModal(true)}
           />
         </div>
       </main>
+
+      {/* Mobile & Tablet Thumb-Zone Bottom Navigation (< lg) */}
+      <nav
+        aria-label="Workspace views"
+        role="tablist"
+        className="grid lg:hidden grid-cols-3 h-14 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm shrink-0"
+      >
+        {(
+          [
+            { id: 'editor', label: 'Markdown', Icon: FilePenLine },
+            { id: 'preview', label: 'Preview', Icon: Eye },
+            { id: 'settings', label: 'Settings', Icon: SlidersHorizontal },
+          ] as const
+        ).map(({ id, label, Icon }) => {
+          const active = mobileView === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setMobileView(id)}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                active
+                  ? 'text-blue-700 dark:text-blue-400'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Icon className="w-[18px] h-[18px]" aria-hidden="true" />
+              <span className="leading-none whitespace-nowrap">{label}</span>
+            </button>
+          );
+        })}
+      </nav>
 
       {/* Config JSON Modal */}
       <ConfigModal

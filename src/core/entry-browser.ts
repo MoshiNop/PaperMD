@@ -5,6 +5,11 @@ import { MarkdownDocx } from './MarkdownDocx';
 MarkdownDocx.defaultImageResolver = browserImageResolver;
 MarkdownDocx.defaultDiagramRenderer = browserDiagramRenderer;
 
-export { browserDiagramRenderer, svgStringToPngItem } from './diagrams-browser';
+export {
+  browserDiagramRenderer,
+  getDiagramCacheKey,
+  seedDiagramCache,
+  svgStringToPngItem,
+} from './diagrams-browser';
 export * from './index';
 export { default } from './index';

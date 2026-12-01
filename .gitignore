@@ -33,9 +33,11 @@ test-results/
 *.tgz
 *.docx
 !examples/**/*.docx
+!public/samples/onboarding.docx
 
 # Development notes, scratch docs & workspace metadata (never commit)
 .aistudio/
+public/assets/aistudio/
 metadata.json
 docs/
 skills/

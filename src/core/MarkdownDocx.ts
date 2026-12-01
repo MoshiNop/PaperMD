@@ -209,29 +209,31 @@ export class MarkdownDocx {
     const diagramOpts: DiagramOptions =
       typeof this.options.diagrams === 'object' ? this.options.diagrams : { enabled: true };
 
-    for (const d of diagrams) {
-      try {
-        const rendered = await renderer.render(d.value, d.format, diagramOpts);
-        this._diagramStore.set(d.id, rendered);
-        if (!rendered) {
+    await Promise.all(
+      diagrams.map(async (d) => {
+        try {
+          const rendered = await renderer.render(d.value, d.format, diagramOpts);
+          this._diagramStore.set(d.id, rendered);
+          if (!rendered) {
+            const w: PaperMdWarning = {
+              code: 'DIAGRAM_FALLBACK',
+              message: `Diagram renderer returned empty image for ${d.format} block; preserved source code`,
+            };
+            this.warnings.push(w);
+            this.options.onWarning?.(w);
+          }
+        } catch (err) {
+          this._diagramStore.set(d.id, null);
           const w: PaperMdWarning = {
-            code: 'DIAGRAM_FALLBACK',
-            message: `Diagram renderer returned empty image for ${d.format} block; preserved source code`,
+            code: 'DIAGRAM_RENDER_ERROR',
+            message: `Could not render ${d.format} diagram; preserved source code`,
+            detail: err instanceof Error ? err.message : String(err),
           };
           this.warnings.push(w);
           this.options.onWarning?.(w);
         }
-      } catch (err) {
-        this._diagramStore.set(d.id, null);
-        const w: PaperMdWarning = {
-          code: 'DIAGRAM_RENDER_ERROR',
-          message: `Could not render ${d.format} diagram; preserved source code`,
-          detail: err instanceof Error ? err.message : String(err),
-        };
-        this.warnings.push(w);
-        this.options.onWarning?.(w);
-      }
-    }
+      }),
+    );
   }
 
   public async toDocument(docOverrides?: Omit<IPropertiesOptions, 'sections'>): Promise<Document> {

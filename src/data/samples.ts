@@ -52,7 +52,7 @@ Combine **bold**, *italic*, ~~strikethrough~~, \`inline code\`, <u>underlined te
 ### Interactive Checklist & Nested Steps
 
 - [x] Native Word semantic styles, internal bookmarks, and optional Table of Contents
-- [x] Real raster images with exact pixel (\`"540xauto"\`) or percentage (\`"30%x30%"\`) sizing
+- [x] Real raster images with exact pixel (\`"540xauto"\`) or percentage (\`"50%x50%"\`) sizing
 - [x] Mermaid diagrams, XY & Pie charts, Gantt schedules, Graphviz DOT, and inline SVG
 - [x] Editable Word OMML equations from \`$...$\`, \`$$...$$\`, \`\\(...\\)\`, and \`\\[...\\]\`
 - [ ] Customize presets, typography, headers/footers, and margins in **Settings** :rocket:
@@ -225,7 +225,7 @@ $$
 | Headings & Links | \`# Heading\` + \`[Jump](#id)\` | Native Styles & Bookmarks | 100% |
 | Equations | \`$...$\`, \`$$...$$\`, \`\\[...\\]\` | Editable OMML Math | 100% |
 | Charts & Graphs | \`mermaid\`, \`dot\`, \`svg\` | Crisp Embedded PNG | 100% |
-| Images | \`![alt](url "30%x30%")\` | Scaled Figure + Caption | 100% |
+| Images | \`![alt](url "50%x50%")\` | Scaled Figure + Caption | 100% |
 
 ### Syntax-Highlighted Code Block
 
@@ -244,7 +244,7 @@ export async function exportReport(source: string): Promise<Uint8Array> {
 
 ### Percentage-Scaled Figure & Definition List
 
-![Layered archival paper architecture](/samples/paper-geometry.jpg "30%x30%")
+![Layered archival paper architecture](/samples/paper-geometry.jpg "50%x50%")
 
 OOXML
 : Office Open XML (ECMA-376), the native zipped XML document format used by Microsoft Word and LibreOffice Writer.

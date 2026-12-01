@@ -1,0 +1,69 @@
+{
+  "fingerprint": "bb35ed90",
+  "diagrams": [
+    {
+      "index": 0,
+      "mediaPath": "word/media/image1.png",
+      "width": 704,
+      "height": 384
+    },
+    {
+      "index": 1,
+      "mediaPath": "word/media/image2.png",
+      "width": 680,
+      "height": 474
+    },
+    {
+      "index": 2,
+      "mediaPath": "word/media/image3.png",
+      "width": 784,
+      "height": 232
+    },
+    {
+      "index": 3,
+      "mediaPath": "word/media/image4.png",
+      "width": 945,
+      "height": 279
+    },
+    {
+      "index": 4,
+      "mediaPath": "word/media/image5.png",
+      "width": 1056,
+      "height": 417
+    },
+    {
+      "index": 5,
+      "mediaPath": "word/media/image6.png",
+      "width": 415,
+      "height": 449
+    },
+    {
+      "index": 6,
+      "mediaPath": "word/media/image7.png",
+      "width": 394,
+      "height": 122
+    },
+    {
+      "index": 7,
+      "mediaPath": "word/media/image8.png",
+      "width": 564,
+      "height": 124
+    }
+  ],
+  "images": [
+    {
+      "src": "/samples/editorial-workspace.jpg",
+      "mediaPath": "word/media/image1.jpg",
+      "type": "jpg",
+      "width": 1080,
+      "height": 603
+    },
+    {
+      "src": "/samples/paper-geometry.jpg",
+      "mediaPath": "word/media/image2.jpg",
+      "type": "jpg",
+      "width": 760,
+      "height": 510
+    }
+  ]
+}

@@ -3,17 +3,39 @@ import type { DiagramFormat, DiagramOptions, DiagramRenderer, MarkdownImageItem 
 const MAX_CACHE_ENTRIES = 80;
 const diagramCache = new Map<string, MarkdownImageItem>();
 
-// Serialize Mermaid renders so concurrent diagrams in the same document never race on Mermaid's DOM/global state
-let renderQueue: Promise<unknown> = Promise.resolve();
+// Serialize only Mermaid's own DOM-touching render() calls; Graphviz, SVG, and PNG encoding run concurrently
+let mermaidQueue: Promise<unknown> = Promise.resolve();
 let mermaidRenderSeq = 0;
+let lastInitializedMermaidTheme: string | null = null;
+let sharedMermaidHost: HTMLDivElement | null = null;
 
-function enqueue<T>(fn: () => Promise<T>): Promise<T> {
-  const next = renderQueue.then(fn, fn);
-  renderQueue = next.then(
+function enqueueMermaid<T>(fn: () => Promise<T>): Promise<T> {
+  const next = mermaidQueue.then(fn, fn);
+  mermaidQueue = next.then(
     () => undefined,
     () => undefined,
   );
   return next;
+}
+
+export function getDiagramCacheKey(
+  code: string,
+  format: DiagramFormat,
+  options?: DiagramOptions,
+): string {
+  const theme = options?.theme ?? 'default';
+  const scale = options?.scale ?? 2;
+  return `${format}:${theme}:${scale}:${code.trim()}`;
+}
+
+export function seedDiagramCache(
+  entries: ReadonlyArray<{ key: string; item: MarkdownImageItem }>,
+): void {
+  for (const { key, item } of entries) {
+    if (!diagramCache.has(key)) {
+      cacheSet(key, item);
+    }
+  }
 }
 
 function cacheSet(key: string, value: MarkdownImageItem): void {
@@ -217,96 +239,10 @@ export async function svgStringToPngItem(
   }
 }
 
-async function renderMermaidToSvg(code: string, options?: DiagramOptions): Promise<string> {
-  const mermaidMod = await import('mermaid');
-  const mermaid = mermaidMod.default;
-
-  const theme = options?.theme ?? 'default';
-
-  mermaid.initialize({
-    startOnLoad: false,
-    securityLevel: 'strict',
-    suppressErrorRendering: true,
-    theme,
-    fontFamily: 'Arial, Helvetica, sans-serif',
-    htmlLabels: false,
-    flowchart: {
-      htmlLabels: false,
-      useMaxWidth: false,
-      curve: 'basis',
-    },
-    class: {
-      htmlLabels: false,
-      useMaxWidth: false,
-    },
-    state: {
-      useMaxWidth: false,
-    },
-    sequence: {
-      useMaxWidth: false,
-    },
-    gantt: {
-      useMaxWidth: false,
-      barHeight: 24,
-      barGap: 6,
-      fontSize: 13,
-      sectionFontSize: 13,
-      topPadding: 44,
-      leftPadding: 110,
-      rightPadding: 36,
-    },
-    er: {
-      useMaxWidth: false,
-    },
-    pie: {
-      useMaxWidth: false,
-    },
-    gitGraph: {
-      useMaxWidth: false,
-    },
-    xyChart: {
-      useMaxWidth: false,
-      width: 680,
-      height: 360,
-    },
-    timeline: {
-      useMaxWidth: false,
-    },
-    journey: {
-      useMaxWidth: false,
-    },
-    quadrantChart: {
-      useMaxWidth: false,
-      chartWidth: 560,
-      chartHeight: 460,
-    },
-    requirement: {
-      useMaxWidth: false,
-    },
-    c4: {
-      useMaxWidth: false,
-    },
-    sankey: {
-      useMaxWidth: false,
-      width: 640,
-      height: 360,
-    },
-    block: {
-      useMaxWidth: false,
-    },
-    packet: {
-      useMaxWidth: false,
-    },
-    kanban: {
-      useMaxWidth: false,
-    },
-    architecture: {
-      useMaxWidth: false,
-    },
-  } as Parameters<typeof mermaid.initialize>[0]);
-
-  const id = `papermd-mmd-${++mermaidRenderSeq}`;
-  // Mount an off-screen container sized to a Word document page width so Gantt/timeline charts stay legible
+function getSharedMermaidHost(): HTMLDivElement {
+  if (sharedMermaidHost && document.body.contains(sharedMermaidHost)) {
+    return sharedMermaidHost;
+  }
   const host = document.createElement('div');
   host.style.position = 'fixed';
   host.style.left = '-100000px';
@@ -314,14 +250,110 @@ async function renderMermaidToSvg(code: string, options?: DiagramOptions): Promi
   host.style.width = '760px';
   host.style.opacity = '0';
   host.style.pointerEvents = 'none';
+  host.setAttribute('aria-hidden', 'true');
   document.body.appendChild(host);
+  sharedMermaidHost = host;
+  return host;
+}
+
+async function renderMermaidToSvg(code: string, options?: DiagramOptions): Promise<string> {
+  const mermaidMod = await import('mermaid');
+  const mermaid = mermaidMod.default;
+  const theme = options?.theme ?? 'default';
+
+  if (lastInitializedMermaidTheme !== theme) {
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      suppressErrorRendering: true,
+      theme,
+      fontFamily: 'Arial, Helvetica, sans-serif',
+      htmlLabels: false,
+      flowchart: {
+        htmlLabels: false,
+        useMaxWidth: false,
+        curve: 'basis',
+      },
+      class: {
+        htmlLabels: false,
+        useMaxWidth: false,
+      },
+      state: {
+        useMaxWidth: false,
+      },
+      sequence: {
+        useMaxWidth: false,
+      },
+      gantt: {
+        useMaxWidth: false,
+        barHeight: 24,
+        barGap: 6,
+        fontSize: 13,
+        sectionFontSize: 13,
+        topPadding: 44,
+        leftPadding: 110,
+        rightPadding: 36,
+      },
+      er: {
+        useMaxWidth: false,
+      },
+      pie: {
+        useMaxWidth: false,
+      },
+      gitGraph: {
+        useMaxWidth: false,
+      },
+      xyChart: {
+        useMaxWidth: false,
+        width: 680,
+        height: 360,
+      },
+      timeline: {
+        useMaxWidth: false,
+      },
+      journey: {
+        useMaxWidth: false,
+      },
+      quadrantChart: {
+        useMaxWidth: false,
+        chartWidth: 560,
+        chartHeight: 460,
+      },
+      requirement: {
+        useMaxWidth: false,
+      },
+      c4: {
+        useMaxWidth: false,
+      },
+      sankey: {
+        useMaxWidth: false,
+        width: 640,
+        height: 360,
+      },
+      block: {
+        useMaxWidth: false,
+      },
+      packet: {
+        useMaxWidth: false,
+      },
+      kanban: {
+        useMaxWidth: false,
+      },
+      architecture: {
+        useMaxWidth: false,
+      },
+    } as Parameters<typeof mermaid.initialize>[0]);
+    lastInitializedMermaidTheme = theme;
+  }
+
+  const id = `papermd-mmd-${++mermaidRenderSeq}`;
+  const host = getSharedMermaidHost();
 
   try {
     const result = await mermaid.render(id, code, host);
     return result.svg;
   } finally {
-    host.remove();
-    // Clean up any temporary error SVG Mermaid might attach to body
+    host.innerHTML = '';
     document.getElementById(`d${id}`)?.remove();
     document.getElementById(id)?.remove();
   }
@@ -348,31 +380,30 @@ export const browserDiagramRenderer: DiagramRenderer = {
     const trimmed = code.trim();
     if (!trimmed) return null;
 
-    const theme = options?.theme ?? 'default';
-    const scale = options?.scale ?? 2;
-    const cacheKey = `${format}:${theme}:${scale}:${trimmed}`;
-
+    const cacheKey = getDiagramCacheKey(trimmed, format, options);
     const cached = diagramCache.get(cacheKey);
     if (cached) return cached;
 
-    return enqueue(async () => {
+    let svg: string;
+    if (format === 'mermaid') {
+      // Only serialize Mermaid's DOM render step; PNG rasterization runs concurrently outside the lock
+      svg = await enqueueMermaid(async () => {
+        const again = diagramCache.get(cacheKey);
+        if (again) return '';
+        return renderMermaidToSvg(trimmed, options);
+      });
       const again = diagramCache.get(cacheKey);
       if (again) return again;
+    } else if (format === 'graphviz') {
+      svg = await renderGraphvizToSvg(trimmed);
+    } else {
+      svg = trimmed;
+    }
 
-      let svg: string;
-      if (format === 'mermaid') {
-        svg = await renderMermaidToSvg(trimmed, options);
-      } else if (format === 'graphviz') {
-        svg = await renderGraphvizToSvg(trimmed);
-      } else {
-        svg = trimmed;
-      }
-
-      const item = await svgStringToPngItem(svg, options);
-      if (item) {
-        cacheSet(cacheKey, item);
-      }
-      return item;
-    });
+    const item = await svgStringToPngItem(svg, options);
+    if (item) {
+      cacheSet(cacheKey, item);
+    }
+    return item;
   },
 };
