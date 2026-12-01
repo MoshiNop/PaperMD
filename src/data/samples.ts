@@ -9,32 +9,12 @@ export interface PlaygroundSample {
   markdown: string;
 }
 
-const SAMPLE_PIPELINE_SVG =
-  'data:image/svg+xml;utf8,' +
-  encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="560" height="140" viewBox="0 0 560 140">
-      <rect width="560" height="140" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
-      <rect x="24" y="38" width="140" height="64" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
-      <text x="94" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#1E3A8A">Markdown</text>
-      <text x="94" y="85" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#475569">GFM · Math · YAML</text>
-      <path d="M168 70 L204 70" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
-      <polygon points="204,65 214,70 204,75" fill="#64748B"/>
-      <rect x="218" y="38" width="136" height="64" rx="8" fill="#F0FDF4" stroke="#16A34A" stroke-width="1.5"/>
-      <text x="286" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#14532D">Typed IR</text>
-      <text x="286" y="85" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#475569">Styles · Images · OMML</text>
-      <path d="M358 70 L394 70" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
-      <polygon points="394,65 404,70 394,75" fill="#64748B"/>
-      <rect x="408" y="38" width="128" height="64" rx="8" fill="#1E3A8A"/>
-      <text x="472" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#FFFFFF">OOXML .docx</text>
-      <text x="472" y="85" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" fill="#BFDBFE">Word &amp; LibreOffice</text>
-    </svg>`,
-  );
-
 export const PLAYGROUND_SAMPLES: PlaygroundSample[] = [
   {
     id: 'kitchen-sink',
-    label: 'Kitchen Sink',
-    description: 'Full feature showcase: frontmatter, alerts, OMML math, tables, syntax-highlighted code, task lists, footnotes',
+    label: 'Full Showcase',
+    description:
+      'Complete onboarding showcase: images, charts, Mermaid & Graphviz diagrams, inline SVG, OMML math, tables, callouts, code blocks, page breaks, and footnotes',
     preset: 'report',
     options: {
       toc: false,
@@ -48,62 +28,206 @@ export const PLAYGROUND_SAMPLES: PlaygroundSample[] = [
       },
     },
     markdown: `---
-title: PaperMD Architecture & Capabilities
-subtitle: Markdown to Microsoft Word Conversion
-author: PaperMD Engineering Team
-date: 2026-11-30
+title: PaperMD Complete Feature Guide
+subtitle: Documents, Diagrams, Charts, Equations & Native Word Styling
+author: PaperMD Editorial Studio
+date: 2026-12-01
 ---
 
-# Executive Overview
+# Welcome to PaperMD :sparkles:
 
-PaperMD converts Markdown into **native OOXML Word documents** with real Word styles (\`Heading 1–6\`, \`Quote\`, \`Code\`, \`Caption\`, \`FootnoteText\`), native OMML math, and full theming control[^1]. Jump directly to [Technical Benchmarks](#technical-benchmarks) or inspect [Mathematical Expressions](#mathematical-expressions).
+**PaperMD** converts Markdown into native Microsoft Word (\`.docx\`) files with real Word styles (\`Heading 1–6\`, \`Quote\`, \`Code\`, \`Caption\`, \`FootnoteText\`), editable equations, embedded images, and crisp diagrams[^1]. Jump straight to [Charts & Graphs](#charts-and-graphs), [Technical Diagrams](#technical-diagrams), or [Mathematical Equations](#mathematical-equations).
+
+![Editorial document layout studio](/samples/editorial-workspace.jpg "540xauto")
 
 > [!NOTE]
-> Drag and drop or paste local PNG, JPEG, GIF, WebP, or SVG images directly into the editor, or reference remote \`https://\` image URLs—PaperMD embeds them right into the \`.docx\`.
+> Edit anything on the left to watch the live Word preview update instantly. Drag, paste, or click **Image** in the toolbar to embed local PNG, JPEG, WebP, GIF, or SVG files directly into your document.
 
-## Formatting & Safe HTML
+## Rich Formatting, Callouts & Lists
 
-Combine **bold**, *italic*, ~~strikethrough~~, \`inline code\`, <u>underlined terms</u>, <mark>highlighted phrases</mark>, H<sub>2</sub>O, E = mc<sup>2</sup>, and keyboard shortcuts like <kbd>Ctrl</kbd> + <kbd>S</kbd>.
+Combine **bold**, *italic*, ~~strikethrough~~, \`inline code\`, <u>underlined terms</u>, <mark>highlighted phrases</mark>, chemical formulas like H<sub>2</sub>O, superscripts like 10<sup>6</sup>, smart typography ("curly quotes" and em-dashes --- handled automatically), and shortcuts such as <kbd>Ctrl</kbd> + <kbd>S</kbd> to download.
 
-### Task Checklist & Nested Lists
+> "Good typography makes complex technical ideas effortless to read, whether on screen or printed on paper."
 
-- [x] Native Word semantic styles, bookmarks, and TOC fields
-- [x] Native Word OMML equations via KaTeX → MathML → OMML
-- [x] Syntax-highlighted code blocks with line numbers
-- [ ] Review exported \`.docx\` in Microsoft Word or LibreOffice Writer
+### Interactive Checklist & Nested Steps
 
-1. Parse Markdown into a typed AST with \`unified\` + \`remark\`
-   1. Extract YAML frontmatter and heading bookmark slugs
-   2. Normalize GitHub alerts, footnotes, and safe HTML subset
-2. Emit semantic OOXML structures with isolated per-instance styles
-3. Pack deterministically with fixed ZIP timestamps when enabled
+- [x] Native Word semantic styles, internal bookmarks, and optional Table of Contents
+- [x] Real raster images with exact pixel (\`"540xauto"\`) or percentage (\`"30%x30%"\`) sizing
+- [x] Mermaid diagrams, XY & Pie charts, Gantt schedules, Graphviz DOT, and inline SVG
+- [x] Editable Word OMML equations from \`$...$\`, \`$$...$$\`, \`\\(...\\)\`, and \`\\[...\\]\`
+- [ ] Customize presets, typography, headers/footers, and margins in **Settings** :rocket:
 
-## Mathematical Expressions
+1. Write structured Markdown with YAML frontmatter
+   1. Organize sections using headings, tables, callouts, and task lists
+   2. Add charts, architectural diagrams, images, and equations inline
+2. Fine-tune page size, margins, and visual theme in **Settings**
+3. Click **Download .docx** to export a clean Word document
 
-Inline physics: Einstein's mass-energy equivalence $E = mc^2$ and Euler's identity $e^{i\\pi} + 1 = 0$.
+<details>
+<summary>Quick Tip: Keyboard Shortcuts & Document Controls</summary>
+Press <strong>Ctrl/Cmd + S</strong> anywhere to export the <code>.docx</code> immediately. Drag the center divider to resize the editor and preview panes, or open <strong>Config JSON</strong> to import and export reusable theme settings.
+</details>
 
-Display integral and Gaussian distribution:
+<!-- pagebreak -->
+
+## Charts & Graphs
+
+PaperMD renders charts locally into crisp high-DPI visuals embedded straight inside the exported Word document.
+
+### Throughput Benchmark (XY Bar & Line Chart)
+
+\`\`\`mermaid
+xychart-beta
+    title "Conversion Throughput by Document Size"
+    x-axis ["10 pg", "50 pg", "100 pg", "250 pg", "500 pg"]
+    y-axis "Time (ms)" 0 --> 600
+    bar [42, 108, 190, 335, 510]
+    line [38, 96, 175, 315, 490]
+\`\`\`
+
+### Content Composition (Pie Chart)
+
+\`\`\`mermaid
+pie title Typical Technical Report Breakdown
+    "Prose & Headings" : 42
+    "Diagrams & Charts" : 24
+    "Tables & Data" : 18
+    "Equations & Code" : 16
+\`\`\`
+
+### Publishing Schedule (Gantt Chart)
+
+\`\`\`mermaid
+gantt
+    title Quarterly Report Production Timeline
+    dateFormat YYYY-MM-DD
+    section Research
+    Data Collection       :a1, 2026-01-05, 10d
+    Statistical Modeling  :after a1, 8d
+    section Writing & Review
+    Draft & Diagrams      :2026-01-16, 10d
+    Final Word Export     :2026-01-24, 5d
+\`\`\`
+
+<!-- pagebreak -->
+
+## Technical Diagrams
+
+Support spans **Mermaid** (flowcharts, sequence, class, state, ER, mindmaps, timelines, quadrants, git graphs), **Graphviz DOT**, and **inline SVG**.
+
+### Conversion Pipeline (Mermaid Flowchart)
+
+\`\`\`mermaid
+flowchart LR
+    A[Markdown + YAML] --> B[AST & Typed IR]
+    B --> C{Rich Elements}
+    C --> D[OMML Equations]
+    C --> E[Mermaid & DOT Diagrams]
+    C --> F[Scaled Images]
+    D & E & F --> G((Native .docx))
+\`\`\`
+
+### Live Preview & Export Flow (Sequence Diagram)
+
+\`\`\`mermaid
+sequenceDiagram
+    participant Author as Writer
+    participant Engine as PaperMD Core
+    participant Renderer as Diagram & Math Engine
+    participant Word as Exported .docx
+    Author->>Engine: Edit Markdown & Theme
+    Engine->>Renderer: Compile LaTeX OMML + Diagrams
+    Renderer-->>Engine: Native Math + High-DPI PNGs
+    Engine-->>Word: Pack Validated OOXML Archive
+\`\`\`
+
+### Review Lifecycle (State Diagram)
+
+\`\`\`mermaid
+stateDiagram-v2
+    [*] --> Draft
+    Draft --> InReview : submit()
+    InReview --> Revisions : requestChanges()
+    Revisions --> InReview : update()
+    InReview --> Published : approve()
+    Published --> [*]
+\`\`\`
+
+### Module Architecture (Graphviz DOT)
+
+\`\`\`dot
+digraph PaperMD {
+  rankdir=LR;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11];
+  Parser [label="Markdown Parser", fillcolor="#EFF6FF", color="#2563EB"];
+  Math [label="OMML Math", fillcolor="#F0FDF4", color="#16A34A"];
+  Diagrams [label="Diagram Engine", fillcolor="#FEF3C7", color="#D97706"];
+  Packer [label="OOXML Packer", fillcolor="#1E3A8A", fontcolor="#FFFFFF", color="#1E3A8A"];
+  Parser -> Math -> Packer;
+  Parser -> Diagrams -> Packer;
+}
+\`\`\`
+
+### Inline Vector Graphic (SVG Block)
+
+\`\`\`svg
+<svg viewBox="0 0 540 100" width="540" height="100" xmlns="http://www.w3.org/2000/svg">
+  <rect x="2" y="2" width="536" height="96" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <rect x="18" y="20" width="156" height="60" rx="8" fill="#EFF6FF" stroke="#2563EB"/>
+  <text x="96" y="46" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#1E3A8A">100% Native</text>
+  <text x="96" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#475569">Word Styles &amp; OMML</text>
+  <rect x="192" y="20" width="156" height="60" rx="8" fill="#F0FDF4" stroke="#16A34A"/>
+  <text x="270" y="46" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#14532D">15+ Diagrams</text>
+  <text x="270" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#475569">Mermaid · DOT · SVG</text>
+  <rect x="366" y="20" width="156" height="60" rx="8" fill="#FEF3C7" stroke="#D97706"/>
+  <text x="444" y="46" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#92400E">Hi-DPI Visuals</text>
+  <text x="444" y="66" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" fill="#475569">Auto-Scaled to Page</text>
+</svg>
+\`\`\`
+
+<!-- pagebreak -->
+
+## Mathematical Equations
+
+Both dollar delimiters ($E = mc^2$) and LaTeX inline delimiters \\( e^{i\\pi} + 1 = 0 \\) compile into editable Word equations[^2].
+
+Gaussian integral:
 
 $$
-\\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}
+\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}
 $$
 
-Matrix transformation (toggle **LibreOffice Compat** in Settings to compare OMML matrix vs bracketed form):
+Recurrence relation with stretchy delimiters and 2D rotation matrix:
+
+\\[
+T(n) = 2T\\left(\\frac{n}{2}\\right) + O(n), \\qquad
+R(\\theta) = \\begin{bmatrix} \\cos\\theta & -\\sin\\theta \\\\ \\sin\\theta & \\cos\\theta \\end{bmatrix}
+\\]
+
+Multi-line aligned derivation and piecewise definition:
+
+\\begin{align}
+f(x) &= x^2 + 2x + 1 \\\\
+f'(x) &= 2x + 2
+\\end{align}
 
 $$
-A = \\begin{pmatrix} \\cos\\theta & -\\sin\\theta \\\\ \\sin\\theta & \\cos\\theta \\end{pmatrix}
+g(x) = \\begin{cases}
+x^2 & x \\ge 0 \\\\
+-x & x < 0
+\\end{cases}
 $$
 
-## Technical Benchmarks
+## Structured Tables, Code & Scaled Images
 
-| Pipeline Stage | PaperMD Strategy | Word Native Feature | Status |
+| Capability | Markdown Input | Word Output | Alignment |
 | :--- | :--- | :---: | ---: |
-| Headings | Real \`Heading1–6\` + Bookmarks | Navigation Pane & TOC | 100% |
-| Tables | Proportional DXA widths | Repeating Header Row | 100% |
-| Equations | KaTeX → MathML → OMML | Editable Word Equation | 100% |
-| Scripts | \`cs\` & \`eastAsia\` slots | Arabic, Hebrew, CJK | 100% |
+| Headings & Links | \`# Heading\` + \`[Jump](#id)\` | Native Styles & Bookmarks | 100% |
+| Equations | \`$...$\`, \`$$...$$\`, \`\\[...\\]\` | Editable OMML Math | 100% |
+| Charts & Graphs | \`mermaid\`, \`dot\`, \`svg\` | Crisp Embedded PNG | 100% |
+| Images | \`![alt](url "30%x30%")\` | Scaled Figure + Caption | 100% |
 
-## Syntax Highlighting
+### Syntax-Highlighted Code Block
 
 \`\`\`typescript lineNumbers
 import markdownDocx, { Packer } from 'papermd';
@@ -111,27 +235,28 @@ import markdownDocx, { Packer } from 'papermd';
 export async function exportReport(source: string): Promise<Uint8Array> {
   const doc = await markdownDocx(source, {
     preset: 'report',
-    toc: { maxDepth: 3, updateOnOpen: true },
+    numberFiguresAndTables: true,
     math: { engine: 'katex', libreOfficeCompat: false },
   });
   return new Uint8Array(await Packer.toBuffer(doc));
 }
 \`\`\`
 
-> [!TIP]
-> Use \`<!-- pagebreak -->\` or \`\\newpage\` anywhere in your document to insert an explicit Word page break.
+### Percentage-Scaled Figure & Definition List
 
-## Definition List & Embedded Visual
+![Layered archival paper architecture](/samples/paper-geometry.jpg "30%x30%")
 
 OOXML
-: Office Open XML (ECMA-376), the native zipped XML format used by Microsoft Word.
+: Office Open XML (ECMA-376), the native zipped XML document format used by Microsoft Word and LibreOffice Writer.
 
 OMML
-: Office Math Markup Language, enabling natively editable equations in Word and LibreOffice.
+: Office Math Markup Language, storing mathematical formulas as natively editable equation objects instead of static bitmaps.
 
-![PaperMD conversion pipeline diagram](${SAMPLE_PIPELINE_SVG} "520x130")
+> [!TIP]
+> Open **Settings → Page** to toggle custom headers, footers, page numbers, paper size, and margins, or switch diagram themes under **Settings → Options**.
 
-[^1]: PaperMD supports customizable theme colors, font sizes, CSS-shorthand page margins, JSON/YAML config files, and isolated per-document styling.
+[^1]: PaperMD supports customizable theme presets, font families, CSS-shorthand page margins, JSON/YAML config files, and isolated per-document styling.
+[^2]: Toggle **LibreOffice Compat** under Settings → Options when exporting equations targeting older LibreOffice Writer versions.
 `,
   },
   {
