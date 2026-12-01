@@ -11,10 +11,24 @@ import {
   MAX_PREVIEW_ZOOM,
   MIN_PREVIEW_ZOOM,
 } from '../utils/previewScale';
+import {
+  computePreviewScrollTarget,
+  extractEditorCursorTarget,
+  normalizeMatchText,
+  type PreviewBlockDescriptor,
+} from '../utils/previewScrollSync';
+
+export interface EditorCursorSignal {
+  offset: number;
+  seq: number;
+  smooth: boolean;
+}
 
 interface DocxPreviewPaneProps {
   docxBytes: Uint8Array | null;
   documentKey?: string;
+  markdown?: string;
+  editorCursorSignal?: EditorCursorSignal | null;
   mathExpressions?: PreviewMathExpression[];
   mathEngine?: 'katex' | 'builtin';
   libreOfficeCompat?: boolean;
@@ -52,9 +66,37 @@ async function predecodeStagingImages(root: HTMLElement): Promise<void> {
   ]);
 }
 
+function collectPreviewBlocks(
+  stage: HTMLElement,
+  container: HTMLElement,
+): PreviewBlockDescriptor[] {
+  const stageRect = stage.getBoundingClientRect();
+  const scrollTop = stage.scrollTop;
+  const nodes = container.querySelectorAll<HTMLElement>(
+    'section.docx p, section.docx h1, section.docx h2, section.docx h3, section.docx h4, section.docx h5, section.docx h6, section.docx tr, section.docx li',
+  );
+
+  const blocks: PreviewBlockDescriptor[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const text = normalizeMatchText(node.textContent || '');
+    if (text.length < 2) continue;
+    const rect = node.getBoundingClientRect();
+    if (rect.height <= 0) continue;
+    blocks.push({
+      text,
+      top: rect.top - stageRect.top + scrollTop,
+      height: rect.height,
+    });
+  }
+  return blocks;
+}
+
 export function DocxPreviewPane({
   docxBytes,
   documentKey = 'default',
+  markdown = '',
+  editorCursorSignal = null,
   mathExpressions = [],
   mathEngine = 'katex',
   libreOfficeCompat = false,
@@ -74,8 +116,16 @@ export function DocxPreviewPane({
   const savedScrollRef = useRef<{ top: number; left: number }>({ top: 0, left: 0 });
   const isRestoringScrollRef = useRef(false);
   const restoreRafRef = useRef<number | null>(null);
+  const smoothUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wasVisibleRef = useRef(false);
   const prevDocKeyRef = useRef(documentKey);
+
+  // Latest editor state refs so async swap callbacks can sync to the exact edited spot
+  const markdownRef = useRef(markdown);
+  markdownRef.current = markdown;
+  const cursorSignalRef = useRef<EditorCursorSignal | null>(editorCursorSignal);
+  cursorSignalRef.current = editorCursorSignal;
+  const pendingCursorSyncRef = useRef(false);
 
   const [pageCount, setPageCount] = useState(0);
   const [stageWidth, setStageWidth] = useState(0);
@@ -93,6 +143,10 @@ export function DocxPreviewPane({
     if (restoreRafRef.current !== null) {
       cancelAnimationFrame(restoreRafRef.current);
       restoreRafRef.current = null;
+    }
+    if (smoothUnlockTimerRef.current !== null) {
+      clearTimeout(smoothUnlockTimerRef.current);
+      smoothUnlockTimerRef.current = null;
     }
   }, []);
 
@@ -128,13 +182,58 @@ export function DocxPreviewPane({
     [cancelPendingRestore],
   );
 
-  // Clean up any pending rAF on unmount
+  // Navigate the preview viewport to the exact section/paragraph matching the editor caret
+  const navigateToEditorCursor = useCallback(
+    (smooth: boolean) => {
+      const signal = cursorSignalRef.current;
+      const stage = stageRef.current;
+      const container = containerRef.current;
+      if (!signal || !stage || !container || stage.clientHeight <= 0) return false;
+      if (container.querySelectorAll('section.docx').length === 0) return false;
+
+      const blocks = collectPreviewBlocks(stage, container);
+      const target = extractEditorCursorTarget(markdownRef.current, signal.offset);
+      const result = computePreviewScrollTarget({
+        blocks,
+        target,
+        currentScrollTop: stage.scrollTop,
+        viewportHeight: stage.clientHeight,
+        totalScrollHeight: stage.scrollHeight,
+      });
+
+      if (result.alreadyVisible) {
+        return true;
+      }
+
+      savedScrollRef.current = {
+        top: result.scrollTop,
+        left: stage.scrollLeft,
+      };
+
+      if (smooth) {
+        cancelPendingRestore();
+        isRestoringScrollRef.current = true;
+        stage.scrollTo({ top: result.scrollTop, behavior: 'smooth' });
+        smoothUnlockTimerRef.current = setTimeout(() => {
+          isRestoringScrollRef.current = false;
+          smoothUnlockTimerRef.current = null;
+        }, 380);
+      } else {
+        restoreScrollPosition(result.scrollTop, stage.scrollLeft);
+      }
+      return true;
+    },
+    [cancelPendingRestore, restoreScrollPosition],
+  );
+
+  // Clean up any pending rAF/timers on unmount
   useEffect(() => cancelPendingRestore, [cancelPendingRestore]);
 
   // Reset scroll to top ONLY when switching to a different sample or opening a new file
   useEffect(() => {
     if (prevDocKeyRef.current !== documentKey) {
       prevDocKeyRef.current = documentKey;
+      pendingCursorSyncRef.current = false;
       savedScrollRef.current = { top: 0, left: 0 };
       const stage = stageRef.current;
       if (stage) {
@@ -143,6 +242,17 @@ export function DocxPreviewPane({
       }
     }
   }, [documentKey]);
+
+  // Respond immediately when the user moves the caret or edits in the Markdown editor
+  useEffect(() => {
+    if (!editorCursorSignal) return;
+    pendingCursorSyncRef.current = true;
+    const synced = navigateToEditorCursor(editorCursorSignal.smooth);
+    // If this was a pure caret navigation (smooth: true) and preview is visible, no post-swap retry needed
+    if (synced && editorCursorSignal.smooth) {
+      pendingCursorSyncRef.current = false;
+    }
+  }, [editorCursorSignal, navigateToEditorCursor]);
 
   const handleStageScroll = useCallback(() => {
     if (isRestoringScrollRef.current) return;
@@ -202,9 +312,17 @@ export function DocxPreviewPane({
       if (isVisible && !wasVisibleRef.current) {
         wasVisibleRef.current = true;
         measureContent();
-        const { top, left } = savedScrollRef.current;
-        if (top > 0 || left > 0) {
-          restoreScrollPosition(top, left);
+        if (pendingCursorSyncRef.current && cursorSignalRef.current) {
+          requestAnimationFrame(() => {
+            if (navigateToEditorCursor(false)) {
+              pendingCursorSyncRef.current = false;
+            }
+          });
+        } else {
+          const { top, left } = savedScrollRef.current;
+          if (top > 0 || left > 0) {
+            restoreScrollPosition(top, left);
+          }
         }
       } else if (!isVisible) {
         wasVisibleRef.current = false;
@@ -217,7 +335,7 @@ export function DocxPreviewPane({
     const ro = new ResizeObserver(handleStageResize);
     ro.observe(stage);
     return () => ro.disconnect();
-  }, [measureContent, restoreScrollPosition]);
+  }, [measureContent, navigateToEditorCursor, restoreScrollPosition]);
 
   // Keep natural content height synced when fonts/diagrams finish laying out
   useEffect(() => {
@@ -232,7 +350,7 @@ export function DocxPreviewPane({
 
   // Double-buffered atomic DOCX rendering: renders entirely off-screen into a detached
   // staging node, applies KaTeX math and pre-decodes images, then swaps children in one
-  // synchronous frame while strictly preserving scroll position (zero blank flashes, zero scroll jumps).
+  // synchronous frame while keeping the edited area or saved scroll position locked in view.
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !docxBytes) return;
@@ -304,7 +422,20 @@ export function DocxPreviewPane({
         measureContent();
 
         if (isStageVisible) {
-          restoreScrollPosition(preserveTop, preserveLeft);
+          // Restore previous scroll first so there is zero flash frame, then sync to edited section if needed
+          stage.scrollTop = preserveTop;
+          stage.scrollLeft = preserveLeft;
+
+          if (pendingCursorSyncRef.current && cursorSignalRef.current) {
+            pendingCursorSyncRef.current = false;
+            const synced = navigateToEditorCursor(false);
+            if (!synced) {
+              restoreScrollPosition(preserveTop, preserveLeft);
+            }
+          } else {
+            restoreScrollPosition(preserveTop, preserveLeft);
+          }
+
           requestAnimationFrame(() => {
             if (sizer) sizer.style.minHeight = '';
           });
@@ -331,6 +462,7 @@ export function DocxPreviewPane({
     libreOfficeCompat,
     katexOptions,
     measureContent,
+    navigateToEditorCursor,
     restoreScrollPosition,
   ]);
 

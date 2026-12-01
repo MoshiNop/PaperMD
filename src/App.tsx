@@ -33,7 +33,7 @@ import {
   useState,
 } from 'react';
 import { ConfigModal } from './components/ConfigModal';
-import { DocxPreviewPane } from './components/DocxPreviewPane';
+import { DocxPreviewPane, type EditorCursorSignal } from './components/DocxPreviewPane';
 import { InspectorSidebar } from './components/InspectorSidebar';
 import {
   browserImageResolver,
@@ -142,9 +142,21 @@ export default function App() {
   const renderSeqRef = useRef(0);
   const immediateRenderRef = useRef(true);
   const hydratedOnboardingRef = useRef(false);
+  const lastCaretOffsetRef = useRef<number | null>(null);
+  const [editorCursorSignal, setEditorCursorSignal] = useState<EditorCursorSignal | null>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+
+  const emitEditorCursor = useCallback((offset: number, smooth: boolean, force = false) => {
+    if (!force && lastCaretOffsetRef.current === offset) return;
+    lastCaretOffsetRef.current = offset;
+    setEditorCursorSignal((prev) => ({
+      offset,
+      seq: (prev?.seq ?? 0) + 1,
+      smooth,
+    }));
+  }, []);
 
   // Track desktop breakpoint so inline flexBasis only applies on lg+ split view
   useEffect(() => {
@@ -377,6 +389,8 @@ export default function App() {
     immediateRenderRef.current = true;
     setSelectedSampleId(sample.id);
     setDocumentSwitchSeq((n) => n + 1);
+    lastCaretOffsetRef.current = null;
+    setEditorCursorSignal(null);
     setMarkdown(sample.markdown);
     setFileName(sample.id);
     setOptions({
@@ -392,14 +406,18 @@ export default function App() {
     (prefix: string, suffix = '', placeholder = '') => {
       const el = textareaRef.current;
       if (!el) {
+        const nextOffset = markdown.length + prefix.length + placeholder.length;
         setMarkdown((prev) => `${prev}${prefix}${placeholder}${suffix}`);
+        emitEditorCursor(nextOffset, true, true);
         return;
       }
       const start = el.selectionStart ?? markdown.length;
       const end = el.selectionEnd ?? markdown.length;
       const selected = markdown.slice(start, end) || placeholder;
       const nextValue = `${markdown.slice(0, start)}${prefix}${selected}${suffix}${markdown.slice(end)}`;
+      const caretEnd = start + prefix.length + selected.length;
       setMarkdown(nextValue);
+      emitEditorCursor(caretEnd, false, true);
 
       requestAnimationFrame(() => {
         el.focus();
@@ -407,7 +425,7 @@ export default function App() {
         el.setSelectionRange(selStart, selStart + selected.length);
       });
     },
-    [markdown],
+    [markdown, emitEditorCursor],
   );
 
   // Decode a local image File/Blob, store it as asset://, and insert Markdown image syntax at caret
@@ -432,6 +450,8 @@ export default function App() {
     setFileName(file.name.replace(/\.(md|markdown|txt)$/i, '') || 'document');
     setSelectedSampleId('custom');
     setDocumentSwitchSeq((n) => n + 1);
+    lastCaretOffsetRef.current = null;
+    setEditorCursorSignal(null);
   };
 
   const handleFileInputChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -854,7 +874,29 @@ export default function App() {
               ref={textareaRef}
               aria-label="Markdown source input"
               value={markdown}
-              onChange={(e) => setMarkdown(e.target.value)}
+              onChange={(e) => {
+                const nextValue = e.target.value;
+                const nextOffset = e.target.selectionStart ?? nextValue.length;
+                setMarkdown(nextValue);
+                emitEditorCursor(nextOffset, false, true);
+              }}
+              onClick={(e) => {
+                emitEditorCursor(e.currentTarget.selectionStart ?? 0, true);
+              }}
+              onKeyUp={(e) => {
+                if (
+                  e.key === 'ArrowUp' ||
+                  e.key === 'ArrowDown' ||
+                  e.key === 'ArrowLeft' ||
+                  e.key === 'ArrowRight' ||
+                  e.key === 'PageUp' ||
+                  e.key === 'PageDown' ||
+                  e.key === 'Home' ||
+                  e.key === 'End'
+                ) {
+                  emitEditorCursor(e.currentTarget.selectionStart ?? 0, true);
+                }
+              }}
               onPaste={handlePaste}
               spellCheck={false}
               placeholder="Write or paste Markdown here, drop a .md file, or paste/drop images..."
@@ -908,6 +950,8 @@ export default function App() {
             <DocxPreviewPane
               docxBytes={docxBytes}
               documentKey={`${selectedSampleId}:${documentSwitchSeq}`}
+              markdown={markdown}
+              editorCursorSignal={editorCursorSignal}
               mathExpressions={mathExpressions}
               mathEngine={options.math?.engine ?? 'katex'}
               libreOfficeCompat={!!options.math?.libreOfficeCompat}
