@@ -73,6 +73,7 @@
         "height": { "oneOf": [{ "type": "number" }, { "type": "string" }] },
         "orientation": { "type": "string", "enum": ["portrait", "landscape"], "default": "portrait" },
         "differentFirstPage": { "type": "boolean", "default": false },
+        "coverPage": { "type": "boolean", "default": false },
         "header": {
           "type": "object",
           "properties": {
@@ -118,6 +119,9 @@
         "tableHeaderBackground": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$", "default": "F2F2F2" },
         "tableBandedRowBackground": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$" },
         "bodyColor": { "type": "string", "pattern": "^[0-9A-Fa-f]{6}$" },
+        "bodyAlign": { "type": "string", "enum": ["left", "center", "right", "justify"] },
+        "firstLineIndent": { "oneOf": [{ "type": "number" }, { "type": "string" }] },
+        "heading1PageBreakBefore": { "type": "boolean", "default": false },
         "heading1Size": { "type": "number", "default": 18 },
         "heading2Size": { "type": "number", "default": 16 },
         "heading3Size": { "type": "number", "default": 14 },

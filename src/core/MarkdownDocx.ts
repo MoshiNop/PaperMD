@@ -159,8 +159,13 @@ export class MarkdownDocx {
       return true;
     });
 
-    await Promise.all(
-      uniqueTokens.map(async (tok) => {
+    const CONCURRENCY = 6;
+    let cursor = 0;
+    const workerCount = Math.min(CONCURRENCY, uniqueTokens.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < uniqueTokens.length) {
+        const idx = cursor++;
+        const tok = uniqueTokens[idx];
         const item = await resolver.resolve(tok.href, tok.text, tok.title, {
           baseDir: this.options.security?.baseDir,
           security: this.options.security,
@@ -171,8 +176,10 @@ export class MarkdownDocx {
           },
         });
         this._imageStore.set(tok.href, item);
-      }),
-    );
+      }
+    });
+
+    await Promise.all(workers);
   }
 
   protected getDiagramRenderer(): DiagramRenderer | null {
@@ -259,6 +266,10 @@ export class MarkdownDocx {
       this._inlineRender,
       docOverrides,
       this._diagramStore,
+      (w) => {
+        this.warnings.push(w);
+        this.options.onWarning?.(w);
+      },
     );
 
     if (this.options.strict && this.warnings.length > 0) {
@@ -279,7 +290,7 @@ export class MarkdownDocx {
     docOverrides?: Omit<IPropertiesOptions, 'sections'>,
   ): Promise<Uint8Array> {
     const doc = await this.toDocument(docOverrides);
-    return packDocumentToUint8Array(doc, {
+    const bytes = await packDocumentToUint8Array(doc, {
       referenceDoc: this.options.referenceDoc,
       deterministic: this.options.deterministic,
       fixedTimestamp: this.options.fixedTimestamp,
@@ -288,6 +299,16 @@ export class MarkdownDocx {
         this.options.onWarning?.(w);
       },
     });
+
+    if (this.options.strict && this.warnings.length > 0) {
+      throw new PaperMdError(
+        'STRICT_WARNINGS',
+        `Strict mode failed with ${this.warnings.length} warning(s): ${this.warnings[0].message}`,
+        [...this.warnings],
+      );
+    }
+
+    return bytes;
   }
 
   /**

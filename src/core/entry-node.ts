@@ -5,4 +5,5 @@ MarkdownDocx.defaultImageResolver = nodeImageResolver;
 
 export * from './index';
 export * from './adapters/node-images';
+export * from './adapters/node-diagrams';
 export { default } from './index';

@@ -80,48 +80,101 @@ export function isDataUri(src: string): boolean {
 // SSRF & Host Validation Security Guards
 // ============================================================
 
+function isPrivateIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if ([a, b, c, d].some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function parseDottedIpv4(str: string): [number, number, number, number] | null {
+  const m = str.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+}
+
 export function isPrivateIpAddress(host: string): boolean {
-  const cleaned = host.replace(/^\[|\]$/g, '').toLowerCase().trim();
+  const cleaned = host.trim().replace(/^\[|\]$/g, '').toLowerCase().trim();
+  const addr = cleaned.includes(':') ? cleaned.split('%')[0] : cleaned;
 
   if (
     cleaned === 'localhost' ||
     cleaned.endsWith('.localhost') ||
     cleaned.endsWith('.local') ||
     cleaned.endsWith('.internal') ||
-    cleaned === '0.0.0.0' ||
-    cleaned === '::' ||
-    cleaned === '::1' ||
-    cleaned === '0:0:0:0:0:0:0:1'
+    addr === '0.0.0.0' ||
+    addr === '::' ||
+    addr === '::1' ||
+    addr === '0:0:0:0:0:0:0:1' ||
+    /^(?:0+:){7}0*[01]$/.test(addr)
   ) {
     return true;
   }
 
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
-  const v4Mapped = cleaned.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  const ipv4Target = v4Mapped ? v4Mapped[1] : cleaned;
-
-  const v4 = ipv4Target.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    const c = Number(v4[3]);
-    const d = Number(v4[4]);
-    if ([a, b, c, d].some((n) => n > 255)) return true;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-    if (a >= 224) return true; // Multicast & reserved
-    return false;
+  // Direct IPv4
+  const directV4 = parseDottedIpv4(addr);
+  if (directV4) {
+    return isPrivateIpv4Octets(...directV4);
   }
 
-  // IPv6 ULA (fc00::/7) and link-local (fe80::/10)
-  if (cleaned.includes(':')) {
-    if (/^(fc|fd)[0-9a-f]{2}:/i.test(cleaned)) return true;
-    if (/^fe[89ab][0-9a-f]:/i.test(cleaned)) return true;
+  // IPv4-mapped IPv6 in dotted form (e.g. ::ffff:127.0.0.1 or 0:0:0:0:0:ffff:127.0.0.1)
+  const v4MappedDotted = addr.match(/^(?:::|(?:0*:){1,6})ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4MappedDotted) {
+    const octets = parseDottedIpv4(v4MappedDotted[1]);
+    return octets ? isPrivateIpv4Octets(...octets) : true;
+  }
+
+  // IPv4-mapped IPv6 in WHATWG URL normalized hex form (e.g. ::ffff:7f00:1 or ::ffff:a9fe:a9fe)
+  const v4MappedHex = addr.match(/^(?:0*:){0,5}ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (v4MappedHex) {
+    const h1 = parseInt(v4MappedHex[1], 16);
+    const h2 = parseInt(v4MappedHex[2], 16);
+    return isPrivateIpv4Octets((h1 >> 8) & 0xff, h1 & 0xff, (h2 >> 8) & 0xff, h2 & 0xff);
+  }
+
+  // IPv4-compatible IPv6 in dotted form (e.g. ::127.0.0.1)
+  const v4CompatDotted = addr.match(/^::(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4CompatDotted) {
+    const octets = parseDottedIpv4(v4CompatDotted[1]);
+    return octets ? isPrivateIpv4Octets(...octets) : true;
+  }
+
+  // IPv4-compatible IPv6 in WHATWG URL normalized hex form (e.g. ::7f00:1)
+  const v4CompatHex = addr.match(/^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (v4CompatHex) {
+    const h1 = parseInt(v4CompatHex[1], 16);
+    const h2 = parseInt(v4CompatHex[2], 16);
+    return isPrivateIpv4Octets((h1 >> 8) & 0xff, h1 & 0xff, (h2 >> 8) & 0xff, h2 & 0xff);
+  }
+
+  // IPv6 special-purpose, NAT64, documentation, discard, ULA (fc00::/7) & link-local (fe80::/10)
+  if (addr.includes(':') && /^[0-9a-f:.]+$/.test(addr)) {
+    // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
+    if (/^0*64:ff9b:/i.test(addr)) return true;
+    // 2001:db8::/32 documentation range
+    if (/^2001:0*db8(?::|$)/i.test(addr)) return true;
+    // 100::/64 discard-only range
+    if (addr === '100::' || /^0*100:(?:0*:)*:/i.test(addr) || /^0*100:(?:0+:){3}/i.test(addr)) {
+      return true;
+    }
+
+    const firstSegment = addr.split(':')[0];
+    if (firstSegment) {
+      const firstHex = parseInt(firstSegment, 16);
+      if (!Number.isNaN(firstHex)) {
+        if ((firstHex & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+        if ((firstHex & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+        if ((firstHex & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+        if ((firstHex & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+        if (firstHex < 0x2000) return true; // 0000::/3 IETF reserved (incl. 0fc0::1 / fc0::1)
+      }
+    }
   }
 
   return false;
@@ -176,15 +229,59 @@ export function validateRemoteImageUrl(
 // Image Title Size Parsing & Scaling
 // ============================================================
 
+function parseHtmlDimensionAttr(
+  raw: string | null | undefined,
+  maxRefPx: number,
+): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'auto') return null;
+  if (trimmed.endsWith('%')) {
+    const pct = parseFloat(trimmed);
+    if (!Number.isFinite(pct) || pct <= 0) return null;
+    return Math.max(1, Math.round((pct / 100) * maxRefPx));
+  }
+  const px = parseInt(trimmed, 10);
+  if (!Number.isFinite(px) || px <= 0) return null;
+  return Math.max(1, px);
+}
+
 export function parseImageTitleSize(
-  token: Pick<ImageTokenLike, 'title'>,
+  token: Pick<ImageTokenLike, 'title'> & { width?: string | null; height?: string | null },
   image: Pick<MarkdownImageItem, 'width' | 'height'>,
+  maxWidthPx = DEFAULT_MAX_IMAGE_WIDTH_PX,
+  maxHeightPx = DEFAULT_MAX_IMAGE_HEIGHT_PX,
 ): {
   width: number;
   height: number;
   title: string | null | undefined;
   isExplicitSize: boolean;
 } {
+  if (token.width != null || token.height != null) {
+    const parsedW = parseHtmlDimensionAttr(token.width, maxWidthPx);
+    const parsedH = parseHtmlDimensionAttr(token.height, maxHeightPx);
+    if (parsedW !== null || parsedH !== null) {
+      let width: number;
+      let height: number;
+      if (parsedW !== null && parsedH !== null) {
+        width = parsedW;
+        height = parsedH;
+      } else if (parsedW !== null) {
+        width = parsedW;
+        height = image.width > 0 ? Math.round((width / image.width) * image.height) : width;
+      } else {
+        height = parsedH!;
+        width = image.height > 0 ? Math.round((height / image.height) * image.width) : height;
+      }
+      return {
+        width: Math.max(1, width),
+        height: Math.max(1, height),
+        title: token.title,
+        isExplicitSize: true,
+      };
+    }
+  }
+
   const title = token.title?.trim();
   const match = title ? title.match(/^(\d+%?|auto)x(\d+%?|auto)$/i) : null;
   if (!match || (match[1].toLowerCase() === 'auto' && match[2].toLowerCase() === 'auto')) {
@@ -412,15 +509,27 @@ export function createFallbackPngBytes(): Uint8Array {
 }
 
 export function parseSvgDimensions(svgText: string): { width: number; height: number } {
-  const widthMatch = svgText.match(/\bwidth\s*=\s*["']([\d.]+)/i);
-  const heightMatch = svgText.match(/\bheight\s*=\s*["']([\d.]+)/i);
+  const svgTagMatch = svgText.match(/<svg\b([^>]*)>/i);
+  const attrText = svgTagMatch ? svgTagMatch[1] : svgText;
+  const widthMatch = attrText.match(/\bwidth\s*=\s*["']\s*([\d.]+)(px|pt|cm|mm|in)?\s*["']/i);
+  const heightMatch = attrText.match(/\bheight\s*=\s*["']\s*([\d.]+)(px|pt|cm|mm|in)?\s*["']/i);
   if (widthMatch && heightMatch) {
+    const toPx = (val: number, unit?: string): number => {
+      const u = (unit || 'px').toLowerCase();
+      if (u === 'pt') return val * (96 / 72);
+      if (u === 'in') return val * 96;
+      if (u === 'cm') return val * (96 / 2.54);
+      if (u === 'mm') return val * (96 / 25.4);
+      return val;
+    };
     return {
-      width: Math.max(16, Math.round(parseFloat(widthMatch[1]))),
-      height: Math.max(16, Math.round(parseFloat(heightMatch[1]))),
+      width: Math.max(16, Math.round(toPx(parseFloat(widthMatch[1]), widthMatch[2]))),
+      height: Math.max(16, Math.round(toPx(parseFloat(heightMatch[1]), heightMatch[2]))),
     };
   }
-  const viewBox = svgText.match(/\bviewBox\s*=\s*["']\s*[\d.-]+\s+[\d.-]+\s+([\d.]+)\s+([\d.]+)/i);
+  const viewBox = attrText.match(
+    /\bviewBox\s*=\s*["']\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i,
+  );
   if (viewBox) {
     return {
       width: Math.max(16, Math.round(parseFloat(viewBox[1]))),
@@ -428,6 +537,14 @@ export function parseSvgDimensions(svgText: string): { width: number; height: nu
     };
   }
   return { width: 320, height: 180 };
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 export function parseDataUriImage(
@@ -447,15 +564,16 @@ export function parseDataUriImage(
   if (ext === 'svg') {
     const svgText = isBase64
       ? new TextDecoder().decode(decodeBase64ToUint8Array(payload))
-      : decodeURIComponent(payload);
+      : safeDecodeURIComponent(payload);
     const dims = parseSvgDimensions(svgText);
     warn?.({
       code: 'SVG_FALLBACK',
       message: 'SVG data URI rasterized via fallback placeholder in non-canvas environment',
     });
     return {
-      type: 'png',
-      data: createFallbackPngBytes(),
+      type: 'svg',
+      data: new TextEncoder().encode(svgText),
+      fallbackPng: createFallbackPngBytes(),
       width: dims.width,
       height: dims.height,
     };
@@ -467,7 +585,7 @@ export function parseDataUriImage(
 
   const data = isBase64
     ? decodeBase64ToUint8Array(payload)
-    : new TextEncoder().encode(decodeURIComponent(payload));
+    : new TextEncoder().encode(safeDecodeURIComponent(payload));
   const dims = sniffImageDimensions(data) ?? { width: 300, height: 200 };
   return {
     type: ext,

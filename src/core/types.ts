@@ -10,7 +10,7 @@ export type Writeable<T> = {
   -readonly [P in keyof T]: T[P];
 };
 
-export type MarkdownImageType = 'jpg' | 'png' | 'gif' | 'bmp';
+export type MarkdownImageType = 'jpg' | 'png' | 'gif' | 'bmp' | 'svg';
 
 export interface ImageTokenLike {
   type?: 'image';
@@ -25,6 +25,8 @@ export interface MarkdownImageItem {
   width: number;
   height: number;
   alt?: string;
+  /** PNG fallback bytes when type === 'svg' for Word backward compatibility */
+  fallbackPng?: Uint8Array;
 }
 
 export type MarkdownImageAdapter = (
@@ -122,6 +124,12 @@ export interface IMarkdownTheme {
   tableBandedRowBackground?: string;
   /** Body text default color (hex without #) */
   bodyColor?: string;
+  /** Body paragraph alignment ('left' | 'center' | 'right' | 'justify') */
+  bodyAlign?: 'left' | 'center' | 'right' | 'justify';
+  /** First-line indent for body paragraphs (pt number or CSS unit like '0.5in', '1.25cm') */
+  firstLineIndent?: number | string;
+  /** Start every Heading 1 on a new page */
+  heading1PageBreakBefore?: boolean;
 
   imageHorizontalAlign?: 'left' | 'center' | 'right';
   imageDefaultSize?: 'actual' | 'auto' | 'fit';
@@ -177,6 +185,8 @@ export interface PageSetupOptions {
   height?: number | string;
   orientation?: 'portrait' | 'landscape';
   differentFirstPage?: boolean;
+  /** Render frontmatter title/subtitle/author/date on a dedicated standalone cover page */
+  coverPage?: boolean;
   header?: {
     left?: string;
     center?: string;
@@ -249,7 +259,9 @@ export interface PaperMdWarning {
     | 'REFERENCE_DOC_ERROR'
     | 'SVG_FALLBACK'
     | 'DIAGRAM_RENDER_ERROR'
-    | 'DIAGRAM_FALLBACK';
+    | 'DIAGRAM_FALLBACK'
+    | 'UNDEFINED_FOOTNOTE'
+    | 'EMPTY_INPUT';
   message: string;
   detail?: string;
 }
@@ -377,6 +389,9 @@ export interface IrFrontmatter {
   author?: string;
   date?: string;
   description?: string;
+  subject?: string;
+  keywords?: string;
+  coverPage?: boolean;
   lang?: string;
   dir?: 'ltr' | 'rtl' | 'auto';
   preset?: ThemePresetName;
@@ -433,6 +448,7 @@ export type IrBlock =
       align: Array<'left' | 'center' | 'right' | null>;
       header: IrTableCell[];
       rows: IrTableCell[][];
+      hasHeader?: boolean;
       caption?: string;
       tableNumber?: number;
       landscape?: boolean;
@@ -454,6 +470,8 @@ export interface IrListItem {
 export interface IrTableCell {
   children: IrInline[];
   align?: 'left' | 'center' | 'right' | null;
+  colSpan?: number;
+  rowSpan?: number;
 }
 
 export interface IrImageInline {
@@ -461,6 +479,8 @@ export interface IrImageInline {
   href: string;
   alt: string;
   title?: string | null;
+  width?: string | null;
+  height?: string | null;
 }
 
 export type IrInline =

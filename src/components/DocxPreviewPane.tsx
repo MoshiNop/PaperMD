@@ -30,6 +30,8 @@ interface DocxPreviewPaneProps {
   markdown?: string;
   editorCursorSignal?: EditorCursorSignal | null;
   mathExpressions?: PreviewMathExpression[];
+  bodyMathExpressions?: PreviewMathExpression[];
+  footnoteMathExpressions?: PreviewMathExpression[];
   mathEngine?: 'katex' | 'builtin';
   libreOfficeCompat?: boolean;
   katexOptions?: Record<string, unknown>;
@@ -98,6 +100,8 @@ export function DocxPreviewPane({
   markdown = '',
   editorCursorSignal = null,
   mathExpressions = [],
+  bodyMathExpressions,
+  footnoteMathExpressions,
   mathEngine = 'katex',
   libreOfficeCompat = false,
   katexOptions,
@@ -379,6 +383,8 @@ export function DocxPreviewPane({
           engine: mathEngine,
           libreOfficeCompat,
           katexOptions,
+          bodyExpressions: bodyMathExpressions,
+          footnoteExpressions: footnoteMathExpressions,
         });
 
         await predecodeStagingImages(staging);
@@ -450,14 +456,19 @@ export function DocxPreviewPane({
         const target = containerRef.current;
         if (target) {
           setPageCount(0);
-          target.innerHTML = `<div style="padding:24px;color:#b91c1c;font-size:13px;">Preview renderer error: ${
+          const errBox = document.createElement('div');
+          errBox.style.cssText = 'padding:24px;color:#b91c1c;font-size:13px;';
+          errBox.textContent = `Preview renderer error: ${
             err instanceof Error ? err.message : String(err)
-          }</div>`;
+          }`;
+          target.replaceChildren(errBox);
         }
       });
   }, [
     docxBytes,
     mathExpressions,
+    bodyMathExpressions,
+    footnoteMathExpressions,
     mathEngine,
     libreOfficeCompat,
     katexOptions,

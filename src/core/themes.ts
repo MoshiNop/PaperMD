@@ -240,6 +240,12 @@ export function parseLengthToTwips(val: string | number): number {
   const inMatch = s.match(/^(-?[\d.]+)\s*(?:in|inch|inches)$/i);
   if (inMatch) return Math.round(parseFloat(inMatch[1]) * IN_TO_TWIPS);
 
+  const pxMatch = s.match(/^(-?[\d.]+)\s*px$/i);
+  if (pxMatch) return Math.round(parseFloat(pxMatch[1]) * (IN_TO_TWIPS / 96));
+
+  const pcMatch = s.match(/^(-?[\d.]+)\s*pc$/i);
+  if (pcMatch) return Math.round(parseFloat(pcMatch[1]) * 240);
+
   const num = parseFloat(s.replace(/pt$/i, '').trim());
   return Number.isNaN(num) ? 0 : Math.round(num * PT_TO_TWIPS);
 }

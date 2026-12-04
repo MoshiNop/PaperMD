@@ -48,7 +48,7 @@ NOTICE
 *.local.md
 tmp/
 temp/
-
+_aud1.md
 # OS & editor files
 .DS_Store
 Thumbs.db

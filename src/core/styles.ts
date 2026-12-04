@@ -9,7 +9,7 @@ import {
   UnderlineType,
 } from 'docx';
 import { buildFontObject, type ScriptProfile } from './scripts';
-import { defaultTheme, resolveTheme } from './themes';
+import { defaultTheme, parseLengthToTwips, resolveTheme } from './themes';
 import type { IMarkdownStyle, IMarkdownTheme, IMarkdownToken, ThemePresetName } from './types';
 
 export const classes = {
@@ -52,10 +52,11 @@ export const classes = {
   DefinitionDesc: 'MdDefinitionDesc',
 } as const;
 
-function makeNumbering(level: number): ILevelsOptions {
+function makeNumbering(level: number, start = 1): ILevelsOptions {
   const leftIndent = 720 * (level + 1);
   return {
     level,
+    start: level === 0 ? start : 1,
     format:
       level <= 2
         ? LevelFormat.DECIMAL
@@ -87,29 +88,62 @@ function makeBullet(level: number, charset: string): ILevelsOptions {
   };
 }
 
-export function createNumberingConfig(): INumberingOptions {
-  return {
-    config: [
-      {
-        reference: 'numbering-points',
-        levels: [0, 1, 2, 3, 4, 5, 6, 7, 8].map(makeNumbering),
-      },
-      {
-        reference: 'bullet-points',
-        levels: [
-          makeBullet(0, '\u2022'),
-          makeBullet(1, '\u25E6'),
-          makeBullet(2, '\u25AA'),
-          makeBullet(3, '\u25B8'),
-          makeBullet(4, '\u25C6'),
-          makeBullet(5, '\u25CF'),
-          makeBullet(6, '\u25A1'),
-          makeBullet(7, '\u2022'),
-          makeBullet(8, '\u25E6'),
-        ],
-      },
-    ],
-  };
+export function createNumberingConfig(customStarts?: ReadonlyArray<number>): INumberingOptions {
+  const config: Writeable<INumberingOptions['config']> = [
+    {
+      reference: 'numbering-points',
+      levels: [0, 1, 2, 3, 4, 5, 6, 7, 8].map((lvl) => makeNumbering(lvl, 1)),
+    },
+    {
+      reference: 'bullet-points',
+      levels: [
+        makeBullet(0, '\u2022'),
+        makeBullet(1, '\u25E6'),
+        makeBullet(2, '\u25AA'),
+        makeBullet(3, '\u25B8'),
+        makeBullet(4, '\u25C6'),
+        makeBullet(5, '\u25CF'),
+        makeBullet(6, '\u25A1'),
+        makeBullet(7, '\u2022'),
+        makeBullet(8, '\u25E6'),
+      ],
+    },
+  ];
+
+  if (customStarts && customStarts.length > 0) {
+    const seen = new Set<number>();
+    for (const raw of customStarts) {
+      const s = Math.floor(raw);
+      if (Number.isFinite(s) && s > 0 && s !== 1 && !seen.has(s)) {
+        seen.add(s);
+        config.push({
+          reference: `numbering-start-${s}`,
+          levels: [0, 1, 2, 3, 4, 5, 6, 7, 8].map((lvl) => makeNumbering(lvl, lvl === 0 ? s : 1)),
+        });
+      }
+    }
+  }
+
+  return { config };
+}
+
+type Writeable<T> = { -readonly [P in keyof T]: T[P] };
+
+function mapBodyAlignment(
+  align?: 'left' | 'center' | 'right' | 'justify',
+): (typeof AlignmentType)[keyof typeof AlignmentType] | undefined {
+  switch (align) {
+    case 'left':
+      return AlignmentType.LEFT;
+    case 'center':
+      return AlignmentType.CENTER;
+    case 'right':
+      return AlignmentType.RIGHT;
+    case 'justify':
+      return AlignmentType.BOTH;
+    default:
+      return undefined;
+  }
 }
 
 export const numbering: INumberingOptions = createNumberingConfig();
@@ -117,8 +151,9 @@ export const numbering: INumberingOptions = createNumberingConfig();
 export function createDefaultStyle(
   theme: Partial<IMarkdownTheme>,
   scriptProfile?: ScriptProfile,
+  preset: ThemePresetName = 'default',
 ): NonNullable<IStylesOptions['default']> {
-  const merged = resolveTheme(theme);
+  const merged = resolveTheme(theme, preset);
   const bodyFont = buildFontObject(
     merged.bodyFont,
     merged.csFont ?? scriptProfile?.csFont,
@@ -181,6 +216,7 @@ export function createDefaultStyle(
         spacing: { before: 480, after: 240 },
         keepNext: true,
         outlineLevel: 0,
+        ...(merged.heading1PageBreakBefore ? { pageBreakBefore: true } : {}),
       },
     },
     heading2: {
@@ -285,8 +321,9 @@ export const defaultStyle = createDefaultStyle(defaultTheme);
 export function createMarkdownStyle(
   _theme: Partial<IMarkdownTheme>,
   scriptProfile?: ScriptProfile,
+  preset: ThemePresetName = 'default',
 ): Record<IMarkdownToken, IMarkdownStyle> {
-  const theme = resolveTheme(_theme);
+  const theme = resolveTheme(_theme, preset);
   const codeFont = theme.codeFont || 'Courier New';
   const headingFont = buildFontObject(
     theme.headingFont,
@@ -299,11 +336,19 @@ export function createMarkdownStyle(
     theme.eastAsiaFont ?? scriptProfile?.eastAsiaFont,
   );
 
+  const spaceTwips = Math.round((theme.spaceSize ?? 6) * 10);
+  const paraSpacingTwips = Math.round((theme.spaceSize ?? 6) * 20);
+  const bodyAlignment = mapBodyAlignment(theme.bodyAlign);
+  const bodyFirstLineIndent =
+    theme.firstLineIndent != null && theme.firstLineIndent !== ''
+      ? { firstLine: Math.max(0, parseLengthToTwips(theme.firstLineIndent)) }
+      : undefined;
+
   return {
     space: {
       className: classes.Space,
       paragraph: {
-        spacing: { before: 0, after: 0 },
+        spacing: { before: spaceTwips, after: spaceTwips },
       },
     },
     code: {
@@ -367,7 +412,9 @@ export function createMarkdownStyle(
     paragraph: {
       className: classes.Paragraph,
       paragraph: {
-        spacing: { before: 120, after: 120 },
+        spacing: { before: paraSpacingTwips, after: paraSpacingTwips },
+        ...(bodyAlignment ? { alignment: bodyAlignment } : {}),
+        ...(bodyFirstLineIndent ? { indent: bodyFirstLineIndent } : {}),
       },
     },
     text: {
@@ -419,6 +466,7 @@ export function createMarkdownStyle(
         spacing: { before: 480, after: 240 },
         keepNext: true,
         outlineLevel: 0,
+        ...(theme.heading1PageBreakBefore ? { pageBreakBefore: true } : {}),
       },
     },
     heading2: {
@@ -568,8 +616,8 @@ export function createDocumentStyle({
   scriptProfile,
 }: CreateDocumentStyleOptions = {}): IStylesOptions {
   const mergedTheme = resolveTheme(theme, preset);
-  const markdownTheme = createMarkdownStyle(mergedTheme, scriptProfile);
-  const defaults = createDefaultStyle(mergedTheme, scriptProfile);
+  const markdownTheme = createMarkdownStyle(mergedTheme, scriptProfile, preset);
+  const defaults = createDefaultStyle(mergedTheme, scriptProfile, preset);
   const paragraphStyles: IParagraphStyleOptions[] = [];
   const characterStyles: ICharacterStyleOptions[] = [];
 

@@ -14,6 +14,7 @@ import {
 } from 'docx';
 import { XMLParser } from 'fast-xml-parser';
 import katex from 'katex';
+import { sanitizeXmlText } from './scripts';
 import type { MathOptions, PaperMdWarning } from './types';
 
 // ============================================================
@@ -130,6 +131,152 @@ class MathBar extends XmlComponent {
   }
 }
 
+class MathAccentProps extends XmlComponent {
+  constructor(chr: string) {
+    super('m:accPr');
+    this.root.push(new MathValElement('m:chr', chr));
+  }
+}
+
+class MathAccent extends XmlComponent {
+  constructor(chr: string, children: MathComponent[]) {
+    super('m:acc');
+    this.root.push(new MathAccentProps(chr));
+    this.root.push(new MathMatrixElement(children.length ? children : [new MathRun(' ')]));
+  }
+}
+
+class MathPhantomProps extends XmlComponent {
+  constructor() {
+    super('m:phantPr');
+    this.root.push(new MathValElement('m:show', 0));
+  }
+}
+
+class MathPhantom extends XmlComponent {
+  constructor(children: MathComponent[]) {
+    super('m:phant');
+    this.root.push(new MathPhantomProps());
+    this.root.push(new MathMatrixElement(children.length ? children : [new MathRun(' ')]));
+  }
+}
+
+class MathArgElement extends XmlComponent {
+  constructor(tag: 'm:sub' | 'm:sup' | 'm:e', children: MathComponent[]) {
+    super(tag);
+    for (const child of children) {
+      this.root.push(child as unknown as XmlComponent);
+    }
+  }
+}
+
+class MathNaryProps extends XmlComponent {
+  constructor(chr: string, hideSub: boolean, hideSup: boolean) {
+    super('m:naryPr');
+    this.root.push(new MathValElement('m:chr', chr));
+    if (hideSub) this.root.push(new MathValElement('m:subHide', 1));
+    if (hideSup) this.root.push(new MathValElement('m:supHide', 1));
+  }
+}
+
+class MathNary extends XmlComponent {
+  constructor(
+    chr: string,
+    lower: MathComponent[],
+    upper: MathComponent[],
+    body: MathComponent[],
+  ) {
+    super('m:nary');
+    this.root.push(new MathNaryProps(chr, lower.length === 0, upper.length === 0));
+    this.root.push(new MathArgElement('m:sub', lower));
+    this.root.push(new MathArgElement('m:sup', upper));
+    this.root.push(new MathArgElement('m:e', body.length ? body : [new MathRun(' ')]));
+  }
+}
+
+const ACCENT_MAP: Record<string, string> = {
+  '^': '\u0302',
+  'ˆ': '\u0302',
+  '\u0302': '\u0302',
+  '~': '\u0303',
+  '∼': '\u0303',
+  '˜': '\u0303',
+  '\u0303': '\u0303',
+  '→': '\u20D7',
+  '⟶': '\u20D7',
+  '\u20D7': '\u20D7',
+  '˙': '\u0307',
+  '.': '\u0307',
+  '\u0307': '\u0307',
+  '¨': '\u0308',
+  '..': '\u0308',
+  '\u0308': '\u0308',
+  'ˇ': '\u030C',
+  '\u030C': '\u030C',
+  '˘': '\u0306',
+  '\u0306': '\u0306',
+  '˚': '\u030A',
+  '\u030A': '\u030A',
+  '´': '\u0301',
+  'ˊ': '\u0301',
+  '\u0301': '\u0301',
+  '`': '\u0300',
+  'ˋ': '\u0300',
+  '\u0300': '\u0300',
+};
+
+const NARY_OPERATORS = new Set([
+  '∑',
+  '∫',
+  '∮',
+  '∬',
+  '∭',
+  '∯',
+  '∰',
+  '∏',
+  '∐',
+  '⋃',
+  '⋂',
+]);
+
+const RELATIONAL_OPERATORS = new Set([
+  '=',
+  '≠',
+  '<',
+  '>',
+  '≤',
+  '≥',
+  '≦',
+  '≧',
+  '≪',
+  '≫',
+  '≈',
+  '≡',
+  '∼',
+  '≃',
+  '≅',
+  '∝',
+  '∈',
+  '∉',
+  '⊂',
+  '⊆',
+  '⊃',
+  '⊇',
+  '→',
+  '←',
+  '⇒',
+  '⇐',
+  '⇔',
+  '↔',
+  '↦',
+  '⟹',
+  '⟺',
+]);
+
+const ADDITIVE_OPERATORS = new Set(['+', '-', '−', '±', '∓']);
+const OPEN_GROUP_MO = new Set(['(', '[', '{', '⟨', '⌈', '⌊']);
+const CLOSE_GROUP_MO = new Set([')', ']', '}', '⟩', '⌉', '⌋']);
+
 interface MathMlNode {
   [key: string]: unknown;
   ':@'?: Record<string, string>;
@@ -212,7 +359,7 @@ function directText(nodes: MathMlNode[]): string {
 }
 
 function textFrom(nodes: MathMlNode[]): MathComponent[] {
-  const txt = directText(nodes);
+  const txt = sanitizeXmlText(directText(nodes));
   return txt ? [new MathRun(txt)] : [];
 }
 
@@ -249,6 +396,151 @@ function isStretchyOrMatrixDelim(node: MathMlNode | undefined): { char: string; 
   const attrs = node[':@'] || {};
   const stretchy = attrs.stretchy === 'true' || attrs.fence === 'true';
   return { char: txt, stretchy };
+}
+
+function extractNaryInfo(
+  node: MathMlNode | undefined,
+  loCompat: boolean,
+): { opChar: string; lower: MathComponent[]; upper: MathComponent[] } | null {
+  if (!node) return null;
+  const tag = tagName(node);
+  if (
+    tag !== 'munderover' &&
+    tag !== 'munder' &&
+    tag !== 'mover' &&
+    tag !== 'msubsup' &&
+    tag !== 'msub' &&
+    tag !== 'msup'
+  ) {
+    return null;
+  }
+
+  const kids = childrenOf(node);
+  const base = kids[0];
+  if (!base) return null;
+  const baseTag = tagName(base);
+  if (baseTag !== 'mo' && !findFirst(childrenOf(base), 'mo')) return null;
+
+  const opChar = directText(childrenOf(base)).trim();
+  if (!NARY_OPERATORS.has(opChar)) return null;
+
+  const lower =
+    tag === 'mover' || tag === 'msup'
+      ? []
+      : kids[1]
+        ? walkNode(kids[1], loCompat)
+        : [];
+  const upper =
+    tag === 'mover' || tag === 'msup'
+      ? kids[1]
+        ? walkNode(kids[1], loCompat)
+        : []
+      : (tag === 'munderover' || tag === 'msubsup') && kids[2]
+        ? walkNode(kids[2], loCompat)
+        : [];
+
+  return { opChar, lower, upper };
+}
+
+function isNaryCandidateNode(node: MathMlNode | undefined): boolean {
+  if (!node) return false;
+  const tag = tagName(node);
+  if (tag === 'mo') {
+    return NARY_OPERATORS.has(directText(childrenOf(node)).trim());
+  }
+  if (
+    tag === 'munderover' ||
+    tag === 'munder' ||
+    tag === 'mover' ||
+    tag === 'msubsup' ||
+    tag === 'msub' ||
+    tag === 'msup'
+  ) {
+    const kids = childrenOf(node);
+    if (!kids[0]) return false;
+    return NARY_OPERATORS.has(directText(childrenOf(kids[0])).trim());
+  }
+  return false;
+}
+
+function consumeNaryBodyNodes(nodes: MathMlNode[], startIdx: number): {
+  bodyNodes: MathMlNode[];
+  nextIndex: number;
+} {
+  let parenDepth = 0;
+  let hasOperand = false;
+  let j = startIdx;
+
+  for (; j < nodes.length; j++) {
+    const cand = nodes[j];
+    const cTag = tagName(cand);
+
+    if (cTag === 'mo') {
+      const moText = directText(childrenOf(cand)).trim();
+      if (OPEN_GROUP_MO.has(moText)) {
+        parenDepth++;
+        hasOperand = true;
+        continue;
+      }
+      if (CLOSE_GROUP_MO.has(moText)) {
+        if (parenDepth === 0) break;
+        parenDepth--;
+        hasOperand = true;
+        continue;
+      }
+      if (parenDepth === 0) {
+        if (RELATIONAL_OPERATORS.has(moText)) break;
+        if (hasOperand && ADDITIVE_OPERATORS.has(moText)) break;
+        if (hasOperand && NARY_OPERATORS.has(moText)) break;
+      }
+      continue;
+    }
+
+    if (parenDepth === 0 && hasOperand && isNaryCandidateNode(cand)) {
+      break;
+    }
+
+    if (cTag !== 'mspace' && cTag !== 'annotation' && cTag !== 'annotation-xml') {
+      hasOperand = true;
+    }
+  }
+
+  return {
+    bodyNodes: nodes.slice(startIdx, j),
+    nextIndex: j - 1,
+  };
+}
+
+function emitNaryComponents(
+  opChar: string,
+  lower: MathComponent[],
+  upper: MathComponent[],
+  body: MathComponent[],
+  loCompat: boolean,
+): MathComponent[] {
+  if (loCompat) {
+    return naryAsSubSup(opChar, lower, upper, body);
+  }
+  const safeBody = body.length ? body : [new MathRun(' ')];
+  if (opChar === '∑') {
+    return [
+      new MathSum({
+        children: safeBody,
+        subScript: lower.length ? lower : undefined,
+        superScript: upper.length ? upper : undefined,
+      }),
+    ];
+  }
+  if (opChar === '∫') {
+    return [
+      new MathIntegral({
+        children: safeBody,
+        subScript: lower.length ? lower : undefined,
+        superScript: upper.length ? upper : undefined,
+      }),
+    ];
+  }
+  return [new MathNary(opChar, lower, upper, safeBody) as unknown as MathComponent];
 }
 
 function walkChildren(nodes: MathMlNode[], loCompat: boolean): MathComponent[] {
@@ -291,103 +583,15 @@ function walkChildren(nodes: MathMlNode[], loCompat: boolean): MathComponent[] {
 
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    const tag = tagName(n);
 
-    // Handle n-ary operators (∑, ∫, ∏) with limits in munderover/munder/mover
-    if (tag === 'munderover' || tag === 'munder' || tag === 'mover') {
-      const kids = childrenOf(n);
-      const moNode = findFirst(kids, 'mo');
-      const opText = moNode ? directText(childrenOf(moNode)) : '';
-      const lower = tag !== 'mover' && kids[1] ? walkNode(kids[1], loCompat) : [];
-      const upper =
-        tag === 'mover'
-          ? kids[1]
-            ? walkNode(kids[1], loCompat)
-            : []
-          : tag === 'munderover' && kids[2]
-            ? walkNode(kids[2], loCompat)
-            : [];
-
-      if (opText.includes('∑') || opText.includes('∫') || opText.includes('∏')) {
-        const body = walkChildren(nodes.slice(i + 1), loCompat);
-        const safeBody = body.length ? body : [new MathRun(' ')];
-        if (opText.includes('∑')) {
-          out.push(
-            ...(loCompat
-              ? naryAsSubSup('∑', lower, upper, body)
-              : [
-                  new MathSum({
-                    children: safeBody,
-                    subScript: lower.length ? lower : undefined,
-                    superScript: upper.length ? upper : undefined,
-                  }),
-                ]),
-          );
-          break;
-        }
-        if (opText.includes('∫')) {
-          out.push(
-            ...(loCompat
-              ? naryAsSubSup('∫', lower, upper, body)
-              : [
-                  new MathIntegral({
-                    children: safeBody,
-                    subScript: lower.length ? lower : undefined,
-                    superScript: upper.length ? upper : undefined,
-                  }),
-                ]),
-          );
-          break;
-        }
-        // Product or other n-ary operator
-        out.push(...naryAsSubSup(opText.trim() || '∏', lower, upper, body));
-        break;
-      }
-    }
-
-    // KaTeX frequently emits msubsup around ∑ / ∫
-    if (tag === 'msubsup') {
-      const ks = childrenOf(n);
-      const base = ks[0];
-      if (tagName(base) === 'mo') {
-        const op = directText(childrenOf(base));
-        if (op.includes('∑') || op.includes('∫') || op.includes('∏')) {
-          const lower = ks[1] ? walkNode(ks[1], loCompat) : [];
-          const upper = ks[2] ? walkNode(ks[2], loCompat) : [];
-          const body = walkChildren(nodes.slice(i + 1), loCompat);
-          const safeBody = body.length ? body : [new MathRun(' ')];
-          if (op.includes('∑')) {
-            out.push(
-              ...(loCompat
-                ? naryAsSubSup('∑', lower, upper, body)
-                : [
-                    new MathSum({
-                      children: safeBody,
-                      subScript: lower.length ? lower : undefined,
-                      superScript: upper.length ? upper : undefined,
-                    }),
-                  ]),
-            );
-            break;
-          }
-          if (op.includes('∫')) {
-            out.push(
-              ...(loCompat
-                ? naryAsSubSup('∫', lower, upper, body)
-                : [
-                    new MathIntegral({
-                      children: safeBody,
-                      subScript: lower.length ? lower : undefined,
-                      superScript: upper.length ? upper : undefined,
-                    }),
-                  ]),
-            );
-            break;
-          }
-          out.push(...naryAsSubSup(op.trim() || '∏', lower, upper, body));
-          break;
-        }
-      }
+    // Handle n-ary operators (∑, ∫, ∮, ∬, ∭, ∯, ∰, ∏, ⋃, ⋂) with bounded body consumption
+    const nary = extractNaryInfo(n, loCompat);
+    if (nary) {
+      const { bodyNodes, nextIndex } = consumeNaryBodyNodes(nodes, i + 1);
+      const body = walkChildren(bodyNodes, loCompat);
+      out.push(...emitNaryComponents(nary.opChar, nary.lower, nary.upper, body, loCompat));
+      i = nextIndex;
+      continue;
     }
 
     out = out.concat(walkNode(n, loCompat));
@@ -410,9 +614,16 @@ function walkNode(node: MathMlNode | undefined, loCompat: boolean): MathComponen
     case 'mrow':
     case 'mstyle':
     case 'mpadded':
-    case 'mphantom':
     case 'semantics':
       return walkChildren(kids, loCompat);
+
+    case 'mphantom': {
+      if (loCompat) {
+        return [new MathRun(' ')];
+      }
+      const hidden = walkChildren(kids, loCompat);
+      return [new MathPhantom(hidden) as unknown as MathComponent];
+    }
 
     case 'annotation':
     case 'annotation-xml':
@@ -493,8 +704,20 @@ function walkNode(node: MathMlNode | undefined, loCompat: boolean): MathComponen
     case 'mover': {
       const base = walkNode(kids[0], loCompat);
       const overText = kids[1] ? directText(childrenOf(kids[1])).trim() : '';
-      if (overText === '¯' || overText === '‾' || overText === 'ˉ' || overText === '―' || overText === '─') {
+      if (
+        overText === '¯' ||
+        overText === '‾' ||
+        overText === 'ˉ' ||
+        overText === '―' ||
+        overText === '─' ||
+        overText === '\u0304' ||
+        overText === '\u0305'
+      ) {
         return [new MathBar('top', base) as unknown as MathComponent];
+      }
+      const accentChr = ACCENT_MAP[overText];
+      if (accentChr && !loCompat) {
+        return [new MathAccent(accentChr, base) as unknown as MathComponent];
       }
       const over = walkNode(kids[1], loCompat);
       return [
@@ -712,8 +935,15 @@ const MACRO_MAP: ReadonlyArray<[string, string]> = [
   ['partial', '∂'],
   ['sum', '∑'],
   ['prod', '∏'],
+  ['coprod', '∐'],
+  ['iiint', '∭'],
+  ['iint', '∬'],
+  ['oiiint', '∰'],
+  ['oiint', '∯'],
   ['int', '∫'],
   ['oint', '∮'],
+  ['bigcup', '⋃'],
+  ['bigcap', '⋂'],
   ['sqrt', '√'],
   ['rightarrow', '→'],
   ['to', '→'],
@@ -780,14 +1010,105 @@ const SUBSCRIPTS: Record<string, string> = {
   ')': '₎',
 };
 
-export function parseLatexToUnicode(latex: string): string {
-  let text = latex.trim();
+function skipWhitespace(str: string, idx: number): number {
+  let i = idx;
+  while (i < str.length && /\s/.test(str[i])) i++;
+  return i;
+}
 
-  // Simple fractions: \frac{a}{b} -> (a)/(b)
-  text = text.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)');
-  // Simple roots: \sqrt[n]{x} -> ⁿ√(x), \sqrt{x} -> √(x)
-  text = text.replace(/\\sqrt\[([^\]]+)\]\{([^{}]+)\}/g, '$1√($2)');
-  text = text.replace(/\\sqrt\{([^{}]+)\}/g, '√($1)');
+function extractBalancedBraceGroup(
+  str: string,
+  openIdx: number,
+): { content: string; endIdx: number } | null {
+  if (openIdx >= str.length || str[openIdx] !== '{') return null;
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '\\' && i + 1 < str.length && (str[i + 1] === '{' || str[i + 1] === '}')) {
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return { content: str.slice(openIdx + 1, i), endIdx: i + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+function expandNestedLatexConstructs(input: string, depth = 0): string {
+  if (depth > 16 || !input.includes('\\')) return input;
+  let out = '';
+  let i = 0;
+
+  while (i < input.length) {
+    if (input[i] === '\\') {
+      // \frac{num}{den}
+      if (input.startsWith('\\frac', i) && !/[a-zA-Z]/.test(input[i + 5] ?? '')) {
+        const numStart = skipWhitespace(input, i + 5);
+        const numGrp = extractBalancedBraceGroup(input, numStart);
+        if (numGrp) {
+          const denStart = skipWhitespace(input, numGrp.endIdx);
+          const denGrp = extractBalancedBraceGroup(input, denStart);
+          if (denGrp) {
+            const numStr = expandNestedLatexConstructs(numGrp.content, depth + 1);
+            const denStr = expandNestedLatexConstructs(denGrp.content, depth + 1);
+            out += `(${numStr})/(${denStr})`;
+            i = denGrp.endIdx;
+            continue;
+          }
+        }
+      }
+
+      // \sqrt[deg]{rad} or \sqrt{rad}
+      if (input.startsWith('\\sqrt', i) && !/[a-zA-Z]/.test(input[i + 5] ?? '')) {
+        let pos = skipWhitespace(input, i + 5);
+        let degStr = '';
+        if (input[pos] === '[') {
+          const closeBracket = input.indexOf(']', pos + 1);
+          if (closeBracket !== -1) {
+            degStr = expandNestedLatexConstructs(input.slice(pos + 1, closeBracket), depth + 1);
+            pos = skipWhitespace(input, closeBracket + 1);
+          }
+        }
+        const radGrp = extractBalancedBraceGroup(input, pos);
+        if (radGrp) {
+          const radStr = expandNestedLatexConstructs(radGrp.content, depth + 1);
+          out += `${degStr}√(${radStr})`;
+          i = radGrp.endIdx;
+          continue;
+        }
+      }
+
+      // \phantom{...}, \hphantom{...}, \vphantom{...}
+      const phantomMatch = input.slice(i).match(/^\\(?:h|v)?phantom(?![a-zA-Z])/);
+      if (phantomMatch) {
+        const grpStart = skipWhitespace(input, i + phantomMatch[0].length);
+        const grp = extractBalancedBraceGroup(input, grpStart);
+        if (grp) {
+          i = grp.endIdx;
+          continue;
+        }
+      }
+    }
+
+    out += input[i];
+    i++;
+  }
+
+  return out;
+}
+
+export function parseLatexToUnicode(latex: string): string {
+  let text = sanitizeXmlText(latex).trim();
+  if (!text) return '';
+
+  // Balanced-brace expansion for nested \frac{...}{...}, \sqrt[...]{...}, and \phantom{...}
+  text = expandNestedLatexConstructs(text);
 
   for (const [macro, symbol] of MACRO_MAP) {
     const re = new RegExp(`\\\\${macro}(?![a-zA-Z])`, 'g');
@@ -802,7 +1123,31 @@ export function parseLatexToUnicode(latex: string): string {
   text = text.replace(/\\([a-zA-Z]+)/g, '$1');
   text = text.replace(/[{}]/g, '');
 
-  return text.trim();
+  return sanitizeXmlText(text.trim());
+}
+
+const MAX_MATHML_CACHE = 400;
+const mathmlCache = new Map<string, string>();
+
+function getCachedMathml(key: string): string | undefined {
+  const hit = mathmlCache.get(key);
+  if (hit !== undefined) {
+    mathmlCache.delete(key);
+    mathmlCache.set(key, hit);
+  }
+  return hit;
+}
+
+function setCachedMathml(key: string, value: string): void {
+  if (mathmlCache.has(key)) {
+    mathmlCache.delete(key);
+  } else if (mathmlCache.size >= MAX_MATHML_CACHE) {
+    const oldestKey = mathmlCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      mathmlCache.delete(oldestKey);
+    }
+  }
+  mathmlCache.set(key, value);
 }
 
 export function renderMathToDocx(
@@ -812,16 +1157,28 @@ export function renderMathToDocx(
   warn?: (w: PaperMdWarning) => void,
 ): DocxMath {
   const engine = mathOptions?.engine ?? 'katex';
-  const trimmed = latex.trim();
+  const trimmed = sanitizeXmlText(latex).trim();
+
+  if (!trimmed) {
+    return new DocxMath({ children: [new MathRun(' ')] });
+  }
 
   if (engine === 'katex') {
+    const cacheKey = `${displayMode}:${JSON.stringify(mathOptions?.katexOptions ?? null)}:${trimmed}`;
     try {
-      const mml = katex.renderToString(trimmed, {
-        output: 'mathml',
-        throwOnError: false,
-        displayMode,
-        ...(mathOptions?.katexOptions ?? {}),
-      });
+      let mml = getCachedMathml(cacheKey);
+      if (mml === undefined) {
+        mml = katex.renderToString(trimmed, {
+          throwOnError: true,
+          ...(mathOptions?.katexOptions ?? {}),
+          output: 'mathml',
+          displayMode,
+        });
+        if (mml.includes('mathcolor="#cc0000"')) {
+          throw new Error(`KaTeX rendered error node for expression: ${trimmed}`);
+        }
+        setCachedMathml(cacheKey, mml);
+      }
       const children = mathmlToDocxChildren(mml, {
         libreOfficeCompat: !!mathOptions?.libreOfficeCompat,
       });

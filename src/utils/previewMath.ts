@@ -4,6 +4,13 @@ import type { IrBlock, IrDocument, IrInline } from '../core/types';
 export interface PreviewMathExpression {
   latex: string;
   display: boolean;
+  inFootnote?: boolean;
+}
+
+export interface ScopedPreviewMathExpressions {
+  all: PreviewMathExpression[];
+  body: PreviewMathExpression[];
+  footnotes: PreviewMathExpression[];
 }
 
 function collectFromInlines(inlines: IrInline[], out: PreviewMathExpression[]): void {
@@ -94,6 +101,34 @@ export function extractMathExpressionsFromIr(
   return out;
 }
 
+/**
+ * Extract body and footnote math expressions separately so live KaTeX preview
+ * stays active in the document body even when footnote DOM nodes differ in count.
+ */
+export function extractScopedMathExpressionsFromIr(
+  ir: IrDocument | null | undefined,
+  ignoreFootnote = false,
+): ScopedPreviewMathExpressions {
+  if (!ir) {
+    return { all: [], body: [], footnotes: [] };
+  }
+  const body: PreviewMathExpression[] = [];
+  collectFromBlocks(ir.blocks, body);
+
+  const footnotes: PreviewMathExpression[] = [];
+  if (!ignoreFootnote && ir.footnotes.length > 0) {
+    for (const fn of ir.footnotes) {
+      collectFromBlocks(fn.blocks, footnotes);
+    }
+  }
+
+  return {
+    all: [...body, ...footnotes],
+    body,
+    footnotes,
+  };
+}
+
 const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
 const OP_RE = /^[=+\-−±×÷≤≥≠≈≡∼∝∣|→←⇒⇐↔⇔∈∉⊂⊆∪∩]$/;
 
@@ -143,6 +178,45 @@ export function sanitizeFallbackMathMl(math: Element): void {
  * so for standard KaTeX mode we swap preview <math> nodes in-place with crisp KaTeX HTML
  * while keeping the fallback MathML sanitizer for LibreOffice Compat / Builtin modes.
  */
+function isFootnoteMathNode(mathEl: Element): boolean {
+  return Boolean(
+    mathEl.closest(
+      '[class*="footnote"], [class*="endnote"], [id*="footnote"], [id*="endnote"], [data-footnote]',
+    ),
+  );
+}
+
+function renderKatexOnNodes(
+  nodes: Element[],
+  exprs: PreviewMathExpression[],
+  katexOptions?: Record<string, unknown>,
+): void {
+  nodes.forEach((mathEl, idx) => {
+    const expr = exprs[idx];
+    if (!expr) {
+      sanitizeFallbackMathMl(mathEl);
+      return;
+    }
+    try {
+      const html = katex.renderToString(expr.latex.trim(), {
+        displayMode: expr.display,
+        throwOnError: false,
+        output: 'html',
+        ...(katexOptions ?? {}),
+      });
+      const wrapper = document.createElement('span');
+      wrapper.className = expr.display
+        ? 'papermd-katex-preview papermd-katex-block'
+        : 'papermd-katex-preview papermd-katex-inline';
+      wrapper.setAttribute('data-math-preview', 'katex');
+      wrapper.innerHTML = html;
+      mathEl.replaceWith(wrapper);
+    } catch {
+      sanitizeFallbackMathMl(mathEl);
+    }
+  });
+}
+
 export function enhancePreviewMath(
   root: HTMLElement,
   expressions: PreviewMathExpression[],
@@ -150,40 +224,54 @@ export function enhancePreviewMath(
     engine?: 'katex' | 'builtin';
     libreOfficeCompat?: boolean;
     katexOptions?: Record<string, unknown>;
+    bodyExpressions?: PreviewMathExpression[];
+    footnoteExpressions?: PreviewMathExpression[];
   } = {},
 ): void {
   const mathNodes = Array.from(root.querySelectorAll('math'));
   if (mathNodes.length === 0) return;
 
-  const useKatexPreview =
-    opts.engine !== 'builtin' &&
-    !opts.libreOfficeCompat &&
-    expressions.length > 0 &&
-    mathNodes.length === expressions.length;
+  const canUseKatex =
+    opts.engine !== 'builtin' && !opts.libreOfficeCompat && expressions.length > 0;
 
-  if (useKatexPreview) {
-    mathNodes.forEach((mathEl, idx) => {
-      const expr = expressions[idx];
-      if (!expr) return;
-      try {
-        const html = katex.renderToString(expr.latex.trim(), {
-          displayMode: expr.display,
-          throwOnError: false,
-          output: 'html',
-          ...(opts.katexOptions ?? {}),
-        });
-        const wrapper = document.createElement('span');
-        wrapper.className = expr.display
-          ? 'papermd-katex-preview papermd-katex-block'
-          : 'papermd-katex-preview papermd-katex-inline';
-        wrapper.setAttribute('data-math-preview', 'katex');
-        wrapper.innerHTML = html;
-        mathEl.replaceWith(wrapper);
-      } catch {
-        sanitizeFallbackMathMl(mathEl);
-      }
-    });
+  // Fast path: 1-to-1 match across the entire rendered document
+  if (canUseKatex && mathNodes.length === expressions.length) {
+    renderKatexOnNodes(mathNodes, expressions, opts.katexOptions);
     return;
+  }
+
+  // Scoped fallback: separate body <math> nodes from footnote/endnote <math> nodes
+  // so footnote duplication or unreferenced footnotes never disable body KaTeX rendering.
+  if (canUseKatex) {
+    const hasTaggedFootnotes = expressions.some((e) => e.inFootnote !== undefined);
+    const bodyExprs =
+      opts.bodyExpressions ??
+      (hasTaggedFootnotes ? expressions.filter((e) => !e.inFootnote) : []);
+    const footnoteExprs =
+      opts.footnoteExpressions ??
+      (hasTaggedFootnotes ? expressions.filter((e) => e.inFootnote) : []);
+
+    const bodyNodes: Element[] = [];
+    const footnoteNodes: Element[] = [];
+    for (const node of mathNodes) {
+      if (isFootnoteMathNode(node)) {
+        footnoteNodes.push(node);
+      } else {
+        bodyNodes.push(node);
+      }
+    }
+
+    if (bodyExprs.length > 0 && bodyNodes.length === bodyExprs.length) {
+      renderKatexOnNodes(bodyNodes, bodyExprs, opts.katexOptions);
+      if (footnoteExprs.length > 0 && footnoteNodes.length === footnoteExprs.length) {
+        renderKatexOnNodes(footnoteNodes, footnoteExprs, opts.katexOptions);
+      } else {
+        for (const fnNode of footnoteNodes) {
+          sanitizeFallbackMathMl(fnNode);
+        }
+      }
+      return;
+    }
   }
 
   for (const mathEl of mathNodes) {

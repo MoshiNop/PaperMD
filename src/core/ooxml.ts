@@ -1,5 +1,5 @@
 import { type Document, Packer } from 'docx';
-import { XMLParser, XMLValidator } from 'fast-xml-parser';
+import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
 import JSZip from 'jszip';
 import type { PaperMdWarning } from './types';
 
@@ -65,9 +65,199 @@ export async function normalizeDocxDeterminism(
   });
 }
 
+type OrderedXmlNode = Record<string, unknown> & {
+  ':@'?: Record<string, string>;
+};
+
+const orderedXmlParser = new XMLParser({
+  ignoreAttributes: false,
+  preserveOrder: true,
+  attributeNamePrefix: '@_',
+  ignoreDeclaration: true,
+  ignorePiTags: true,
+});
+
+const orderedXmlBuilder = new XMLBuilder({
+  ignoreAttributes: false,
+  preserveOrder: true,
+  attributeNamePrefix: '@_',
+  suppressEmptyNode: true,
+});
+
+const SEMANTIC_STYLE_RPR_KEEP = new Set([
+  'MdCode',
+  'MdCodespan',
+  'MdDel',
+  'MdTag',
+  'MdHtml',
+]);
+
+function mergeReferenceStylesXml(targetStylesXml: string, refStylesXml: string): string {
+  const targetTree = orderedXmlParser.parse(targetStylesXml) as OrderedXmlNode[];
+  const refTree = orderedXmlParser.parse(refStylesXml) as OrderedXmlNode[];
+
+  const targetStylesNode = targetTree.find((n) => n && Array.isArray(n['w:styles']));
+  const refStylesNode = refTree.find((n) => n && Array.isArray(n['w:styles']));
+
+  if (!targetStylesNode || !refStylesNode) {
+    return refStylesXml;
+  }
+
+  // Copy any missing xmlns declarations from target w:styles onto ref w:styles
+  if (targetStylesNode[':@']) {
+    refStylesNode[':@'] ??= {};
+    for (const [attrKey, attrVal] of Object.entries(targetStylesNode[':@'])) {
+      if (attrKey.startsWith('@_xmlns') && !(attrKey in refStylesNode[':@'])) {
+        refStylesNode[':@'][attrKey] = attrVal;
+      }
+    }
+  }
+
+  const refChildren = refStylesNode['w:styles'] as OrderedXmlNode[];
+  const targetChildren = targetStylesNode['w:styles'] as OrderedXmlNode[];
+
+  const refStyleIds = new Set<string>();
+  for (const child of refChildren) {
+    if (child && 'w:style' in child) {
+      const styleId = child[':@']?.['@_w:styleId'];
+      if (styleId) refStyleIds.add(styleId);
+    }
+  }
+
+  for (const child of targetChildren) {
+    if (!child || !('w:style' in child)) continue;
+    const styleId = child[':@']?.['@_w:styleId'];
+    if (!styleId || refStyleIds.has(styleId)) continue;
+
+    const styleBody = Array.isArray(child['w:style'])
+      ? (child['w:style'] as OrderedXmlNode[])
+      : [];
+    const basedOnNode = styleBody.find((c) => c && 'w:basedOn' in c);
+    const basedOnVal = basedOnNode?.[':@']?.['@_w:val'];
+
+    const shouldStripRPr =
+      Boolean(basedOnVal && refStyleIds.has(basedOnVal)) &&
+      !SEMANTIC_STYLE_RPR_KEEP.has(styleId) &&
+      !(styleId === 'MdBlockquote' && basedOnVal === 'Normal');
+
+    const nextBody = shouldStripRPr
+      ? styleBody.filter((c) => !(c && 'w:rPr' in c))
+      : styleBody;
+
+    refChildren.push({
+      ...child,
+      'w:style': nextBody,
+    });
+    refStyleIds.add(styleId);
+  }
+
+  const built = orderedXmlBuilder.build(refTree);
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n${built}`;
+}
+
+const OPC_PART_METADATA: Record<
+  string,
+  { partName: string; contentType: string; relType: string; relTarget: string }
+> = {
+  'word/styles.xml': {
+    partName: '/word/styles.xml',
+    contentType:
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml',
+    relType:
+      'http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles',
+    relTarget: 'styles.xml',
+  },
+  'word/theme/theme1.xml': {
+    partName: '/word/theme/theme1.xml',
+    contentType: 'application/vnd.openxmlformats-officedocument.theme+xml',
+    relType:
+      'http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme',
+    relTarget: 'theme/theme1.xml',
+  },
+  'word/fontTable.xml': {
+    partName: '/word/fontTable.xml',
+    contentType:
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml',
+    relType:
+      'http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable',
+    relTarget: 'fontTable.xml',
+  },
+};
+
+async function ensureOpcPartRegistrations(
+  targetZip: JSZip,
+  transferredParts: Set<string>,
+): Promise<void> {
+  if (transferredParts.size === 0) return;
+
+  const ctFile = targetZip.files['[Content_Types].xml'];
+  if (ctFile && !ctFile.dir) {
+    let ctXml = await ctFile.async('string');
+    let ctModified = false;
+    for (const part of transferredParts) {
+      const meta = OPC_PART_METADATA[part];
+      if (!meta) continue;
+      const hasOverride = new RegExp(
+        `PartName\\s*=\\s*["']${meta.partName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']`,
+        'i',
+      ).test(ctXml);
+      if (!hasOverride && /<\/Types>/i.test(ctXml)) {
+        ctXml = ctXml.replace(
+          /<\/Types>/i,
+          `<Override PartName="${meta.partName}" ContentType="${meta.contentType}"/></Types>`,
+        );
+        ctModified = true;
+      }
+    }
+    if (ctModified) {
+      targetZip.file('[Content_Types].xml', ctXml);
+    }
+  }
+
+  const docRelsPath = 'word/_rels/document.xml.rels';
+  const docRelsFile = targetZip.files[docRelsPath];
+  if (docRelsFile && !docRelsFile.dir) {
+    let relsXml = await docRelsFile.async('string');
+    let maxId = 0;
+    for (const m of relsXml.matchAll(/\bId\s*=\s*["']rId(\d+)["']/g)) {
+      const num = parseInt(m[1], 10);
+      if (num > maxId) maxId = num;
+    }
+
+    let relsModified = false;
+    for (const part of transferredParts) {
+      const meta = OPC_PART_METADATA[part];
+      if (!meta) continue;
+      const hasRel =
+        relsXml.includes(meta.relType) ||
+        new RegExp(
+          `Target\\s*=\\s*["']/?(?:word/)?${meta.relTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']`,
+          'i',
+        ).test(relsXml);
+
+      if (!hasRel) {
+        const newRelTag = `<Relationship Id="rId${++maxId}" Type="${meta.relType}" Target="${meta.relTarget}"/>`;
+        if (/<\/Relationships>/i.test(relsXml)) {
+          relsXml = relsXml.replace(/<\/Relationships>/i, `${newRelTag}</Relationships>`);
+          relsModified = true;
+        } else if (/<Relationships\b[^>]*\/>/i.test(relsXml)) {
+          relsXml = relsXml.replace(
+            /<Relationships\b([^>]*)\/>/i,
+            `<Relationships$1>${newRelTag}</Relationships>`,
+          );
+          relsModified = true;
+        }
+      }
+    }
+    if (relsModified) {
+      targetZip.file(docRelsPath, relsXml);
+    }
+  }
+}
+
 /**
  * Inherit styles (styles.xml, theme/theme1.xml, fontTable.xml) from a user's
- * custom .docx / .dotx template.
+ * custom .docx / .dotx template while preserving missing PaperMD semantic styles.
  */
 export async function applyReferenceDoc(
   targetBytes: Uint8Array,
@@ -84,21 +274,35 @@ export async function applyReferenceDoc(
       'word/fontTable.xml',
     ];
 
-    let transferred = 0;
+    const transferredParts = new Set<string>();
     for (const part of transferableParts) {
       const refFile = refZip.files[part];
       if (refFile && !refFile.dir) {
-        const xml = await refFile.async('uint8array');
-        targetZip.file(part, xml);
-        transferred++;
+        if (part === 'word/styles.xml') {
+          const refStylesXml = await refFile.async('string');
+          const targetStylesFile = targetZip.files['word/styles.xml'];
+          if (targetStylesFile && !targetStylesFile.dir) {
+            const targetStylesXml = await targetStylesFile.async('string');
+            const mergedStylesXml = mergeReferenceStylesXml(targetStylesXml, refStylesXml);
+            targetZip.file(part, mergedStylesXml);
+          } else {
+            targetZip.file(part, refStylesXml);
+          }
+        } else {
+          const xmlBytes = await refFile.async('uint8array');
+          targetZip.file(part, xmlBytes);
+        }
+        transferredParts.add(part);
       }
     }
 
-    if (transferred === 0) {
+    if (transferredParts.size === 0) {
       warn?.({
         code: 'REFERENCE_DOC_ERROR',
         message: 'Reference document contained no transferable style parts (styles.xml)',
       });
+    } else {
+      await ensureOpcPartRegistrations(targetZip, transferredParts);
     }
 
     return targetZip.generateAsync({
@@ -170,6 +374,24 @@ export interface DocxValidationResult {
   documentXml: string;
   stylesXml: string;
   numberingXml: string;
+}
+
+export function normalizeOpcPath(baseDir: string, rawTarget: string): string {
+  const withoutHash = rawTarget.split('#')[0];
+  const combined = withoutHash.startsWith('/')
+    ? withoutHash.slice(1)
+    : `${baseDir}${withoutHash}`;
+  const segments = combined.replace(/\\/g, '/').split('/');
+  const resolved: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      resolved.pop();
+    } else {
+      resolved.push(seg);
+    }
+  }
+  return resolved.join('/');
 }
 
 const relParser = new XMLParser({
@@ -270,12 +492,14 @@ export async function validateDocxBuffer(
           const parsed = relParser.parse(text);
           const relsRaw = parsed?.Relationships?.Relationship;
           const rels = Array.isArray(relsRaw) ? relsRaw : relsRaw ? [relsRaw] : [];
-          const baseDir = part === '_rels/.rels' ? '' : part.replace(/\/_rels\/[^/]+\.rels$/, '/');
+          const baseDir = part.replace(/(?:^|\/)_rels\/[^/]*\.rels$/, (m) =>
+            m.startsWith('/') ? '/' : '',
+          );
           for (const rel of rels) {
             if (!rel || rel.TargetMode === 'External' || !rel.Target) continue;
-            const target = String(rel.Target).startsWith('/')
-              ? String(rel.Target).slice(1)
-              : `${baseDir}${String(rel.Target)}`.replace(/\/\.\//g, '/');
+            const rawTarget = String(rel.Target);
+            if (rawTarget.startsWith('#')) continue;
+            const target = normalizeOpcPath(baseDir, rawTarget);
             if (!partSet.has(target)) {
               errors.push(`Broken internal relationship in ${part} -> "${target}"`);
             }

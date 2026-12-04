@@ -42,7 +42,7 @@ export function normalizeMatchText(input: string): string {
     .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
     .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
     .replace(/[\u2013\u2014]/g, '-')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
@@ -68,6 +68,8 @@ export function stripMarkdownLineSyntax(rawLine: string): string {
   // Leading blockquote, heading, list, task list, definition list markers
   s = s.replace(/^(?:>\s*)+/, '');
   s = s.replace(/^#{1,6}\s+/, '');
+  // Trailing explicit heading custom IDs {#custom-id}
+  s = s.replace(/\s*\{#[A-Za-z0-9_.:-]+\}\s*$/, '');
   s = s.replace(/^[-*+]\s+\[[ xX]\]\s+/, '');
   s = s.replace(/^[-*+]\s+/, '');
   s = s.replace(/^\d+[.)]\s+/, '');
@@ -93,8 +95,8 @@ export function stripMarkdownLineSyntax(rawLine: string): string {
   s = s.replace(/<[^>]+>/g, ' ');
   // Table pipes
   s = s.replace(/\|/g, ' ');
-  // Emphasis / strikethrough markers
-  s = s.replace(/(\*\*|__|~~|\*|_)/g, '');
+  // Emphasis / strikethrough / highlight markers
+  s = s.replace(/(\*\*|__|~~|==|\*|_)/g, '');
 
   return normalizeMatchText(s);
 }

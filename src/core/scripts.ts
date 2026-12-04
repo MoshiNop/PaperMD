@@ -1,6 +1,8 @@
 /**
- * Complex script & bidirectional (RTL/LTR) detection and OOXML font-slot helpers.
- * Supports Arabic, Hebrew, Devanagari, and CJK scripts.
+ * Complex script & bidirectional (RTL/LTR) detection, XML sanitization,
+ * and OOXML font-slot helpers.
+ * Supports Arabic, Hebrew, Devanagari, and CJK scripts while treating all
+ * other scripts naturally as standard LTR ('latin').
  */
 
 export type ScriptKind = 'latin' | 'arabic' | 'hebrew' | 'devanagari' | 'cjk';
@@ -8,7 +10,16 @@ export type ScriptKind = 'latin' | 'arabic' | 'hebrew' | 'devanagari' | 'cjk';
 const RE_ARABIC = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
 const RE_HEBREW = /[\u0590-\u05FF\uFB1D-\uFB4F]/;
 const RE_DEVANAGARI = /[\u0900-\u097F]/;
-const RE_CJK = /[\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF]/;
+const RE_LATIN_LTR = /[A-Za-z\u00C0-\u024F\u0370-\u04FF\u0980-\u0E7F]/;
+const RE_CJK =
+  /[\u3400-\u4DBF\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF\u{20000}-\u{2FA1F}]/u;
+
+// XML 1.0 illegal control characters (excludes \t=\x09, \n=\x0A, \r=\x0D) and noncharacters
+// eslint-disable-next-line no-control-regex
+const RE_ILLEGAL_XML_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g;
+// Lone unpaired UTF-16 high or low surrogates (preserves valid surrogate pairs like emoji)
+const RE_LONE_SURROGATES =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 export interface ScriptProfile {
   script: ScriptKind;
@@ -20,19 +31,41 @@ export interface ScriptProfile {
   eastAsiaFont?: string;
 }
 
+/**
+ * Strip XML 1.0 illegal control characters and unpaired UTF-16 surrogates
+ * while keeping \t, \n, \r, and valid astral plane surrogate pairs intact.
+ */
+export function sanitizeXmlText(text: string): string {
+  if (!text) return '';
+  return text.replace(RE_ILLEGAL_XML_CHARS, '').replace(RE_LONE_SURROGATES, '');
+}
+
+/**
+ * Returns true if text contains ANY Arabic or Hebrew character (for run-level <w:rtl/>).
+ */
+export function hasRtlCharacters(text: string): boolean {
+  if (!text) return false;
+  return RE_ARABIC.test(text) || RE_HEBREW.test(text);
+}
+
 export function detectScript(text: string): ScriptKind {
   if (!text) return 'latin';
+  let latin = 0;
   let arabic = 0;
   let hebrew = 0;
   let devanagari = 0;
   let cjk = 0;
 
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (RE_ARABIC.test(ch)) arabic++;
+  for (const ch of text) {
+    if (RE_LATIN_LTR.test(ch)) latin++;
+    else if (RE_ARABIC.test(ch)) arabic++;
     else if (RE_HEBREW.test(ch)) hebrew++;
     else if (RE_DEVANAGARI.test(ch)) devanagari++;
     else if (RE_CJK.test(ch)) cjk++;
+  }
+
+  if (latin > arabic + hebrew && latin > Math.max(devanagari, cjk)) {
+    return 'latin';
   }
 
   const max = Math.max(arabic, hebrew, devanagari, cjk);
@@ -44,14 +77,48 @@ export function detectScript(text: string): ScriptKind {
 }
 
 export function isRtlText(text: string): boolean {
-  const script = detectScript(text);
-  return script === 'arabic' || script === 'hebrew';
+  if (!text) return false;
+  let latin = 0;
+  let arabic = 0;
+  let hebrew = 0;
+  let otherLtr = 0;
+  let firstStrong: 'ltr' | 'rtl' | null = null;
+
+  for (const ch of text) {
+    if (RE_ARABIC.test(ch)) {
+      arabic++;
+      if (!firstStrong) firstStrong = 'rtl';
+    } else if (RE_HEBREW.test(ch)) {
+      hebrew++;
+      if (!firstStrong) firstStrong = 'rtl';
+    } else if (RE_LATIN_LTR.test(ch)) {
+      latin++;
+      if (!firstStrong) firstStrong = 'ltr';
+    } else if (RE_DEVANAGARI.test(ch) || RE_CJK.test(ch)) {
+      otherLtr++;
+      if (!firstStrong) firstStrong = 'ltr';
+    }
+  }
+
+  const rtl = arabic + hebrew;
+  const ltr = latin + otherLtr;
+  if (rtl === 0) return false;
+  if (rtl >= ltr) return true;
+  if (firstStrong === 'rtl' && rtl * 2 >= ltr) return true;
+  return false;
+}
+
+function matchesLangTag(langLower: string | undefined, prefixes: ReadonlyArray<string>): boolean {
+  if (!langLower) return false;
+  return prefixes.some(
+    (p) => langLower === p || langLower.startsWith(`${p}-`) || langLower.startsWith(`${p}_`),
+  );
 }
 
 export function getScriptProfile(text: string, explicitLang?: string): ScriptProfile {
-  const langLower = explicitLang?.toLowerCase();
+  const langLower = explicitLang?.trim().toLowerCase();
 
-  if (langLower?.startsWith('ar') || langLower?.startsWith('ur') || langLower?.startsWith('fa')) {
+  if (matchesLangTag(langLower, ['ar', 'ur', 'fa'])) {
     return {
       script: 'arabic',
       dir: 'rtl',
@@ -60,7 +127,7 @@ export function getScriptProfile(text: string, explicitLang?: string): ScriptPro
       csFont: 'Tahoma',
     };
   }
-  if (langLower?.startsWith('he') || langLower?.startsWith('iw')) {
+  if (matchesLangTag(langLower, ['he', 'iw'])) {
     return {
       script: 'hebrew',
       dir: 'rtl',
@@ -69,7 +136,7 @@ export function getScriptProfile(text: string, explicitLang?: string): ScriptPro
       csFont: 'Arial',
     };
   }
-  if (langLower?.startsWith('hi') || langLower?.startsWith('mr') || langLower?.startsWith('ne')) {
+  if (matchesLangTag(langLower, ['hi', 'mr', 'ne'])) {
     return {
       script: 'devanagari',
       dir: 'ltr',
@@ -78,15 +145,15 @@ export function getScriptProfile(text: string, explicitLang?: string): ScriptPro
       csFont: 'Nirmala UI',
     };
   }
-  if (langLower?.startsWith('zh') || langLower?.startsWith('ja') || langLower?.startsWith('ko')) {
+  if (matchesLangTag(langLower, ['zh', 'ja', 'ko'])) {
     return {
       script: 'cjk',
       dir: 'ltr',
       langTag: explicitLang || 'zh-CN',
       eastAsiaLangTag: explicitLang || 'zh-CN',
-      eastAsiaFont: langLower.startsWith('ja')
+      eastAsiaFont: matchesLangTag(langLower, ['ja'])
         ? 'Yu Gothic'
-        : langLower.startsWith('ko')
+        : matchesLangTag(langLower, ['ko'])
           ? 'Malgun Gothic'
           : 'Microsoft YaHei',
     };

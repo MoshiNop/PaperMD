@@ -1,3 +1,4 @@
+import JSZip from 'jszip';
 import {
   AlertTriangle,
   Bold,
@@ -10,7 +11,9 @@ import {
   ImagePlus,
   Italic,
   Link2,
+  Loader2,
   Moon,
+  RotateCcw,
   SeparatorHorizontal,
   Sigma,
   SlidersHorizontal,
@@ -54,8 +57,8 @@ import {
   preloadOnboardingBundle,
 } from './utils/onboardingCache';
 import {
-  extractMathExpressionsFromIr,
-  type PreviewMathExpression,
+  extractScopedMathExpressionsFromIr,
+  type ScopedPreviewMathExpressions,
 } from './utils/previewMath';
 import { DEFAULT_PREVIEW_ZOOM } from './utils/previewScale';
 
@@ -96,26 +99,153 @@ function slugifyAssetName(name: string): string {
   return base || 'image';
 }
 
-export default function App() {
-  const initialSample = PLAYGROUND_SAMPLES[0];
+const WORKSPACE_STORAGE_KEY = 'papermd:workspace:v2';
+const LEGACY_DRAFT_STORAGE_KEY = 'papermd:draft:v1';
 
-  const [selectedSampleId, setSelectedSampleId] = useState(initialSample.id);
+interface SavedTabState {
+  markdown: string;
+  fileName: string;
+  options: MarkdownDocxOptions;
+}
+
+interface SavedWorkspace {
+  activeTabId: string;
+  tabs: Record<string, SavedTabState>;
+}
+
+function stripNonSerializableOptions(opts: MarkdownDocxOptions): MarkdownDocxOptions {
+  const {
+    imageAdapter: _ia,
+    imageResolver: _ir,
+    diagramRenderer: _dr,
+    referenceDoc: _rd,
+    plugins: _pl,
+    onWarning: _ow,
+    ...rest
+  } = opts;
+  return rest;
+}
+
+function buildDefaultTabState(tabId: string): SavedTabState {
+  const sample = PLAYGROUND_SAMPLES.find((s) => s.id === tabId) ?? PLAYGROUND_SAMPLES[0];
+  return {
+    markdown: sample.markdown,
+    fileName: sample.id === PLAYGROUND_SAMPLES[0].id ? 'papermd-document' : sample.id,
+    options: {
+      preset: sample.preset,
+      gfm: true,
+      math: { engine: 'katex', libreOfficeCompat: false },
+      ...(sample.options ?? {}),
+    },
+  };
+}
+
+function sanitizeTabState(raw: unknown, fallbackId: string): SavedTabState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<SavedTabState>;
+  if (typeof candidate.markdown !== 'string') return null;
+  const fallback = buildDefaultTabState(fallbackId);
+  return {
+    markdown: candidate.markdown,
+    fileName:
+      typeof candidate.fileName === 'string' && candidate.fileName.trim()
+        ? candidate.fileName
+        : fallback.fileName,
+    options:
+      candidate.options && typeof candidate.options === 'object'
+        ? (candidate.options as MarkdownDocxOptions)
+        : fallback.options,
+  };
+}
+
+function loadSavedWorkspace(): SavedWorkspace {
+  const defaultId = PLAYGROUND_SAMPLES[0].id;
+  if (typeof window === 'undefined') {
+    return { activeTabId: defaultId, tabs: {} };
+  }
+  try {
+    const raw = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedWorkspace>;
+      if (parsed && typeof parsed === 'object' && parsed.tabs && typeof parsed.tabs === 'object') {
+        const tabs: Record<string, SavedTabState> = {};
+        for (const [id, entry] of Object.entries(parsed.tabs)) {
+          const clean = sanitizeTabState(entry, id);
+          if (clean) tabs[id] = clean;
+        }
+        const validSampleIds = new Set(PLAYGROUND_SAMPLES.map((s) => s.id));
+        const requestedActive = typeof parsed.activeTabId === 'string' ? parsed.activeTabId : defaultId;
+        const activeTabId =
+          validSampleIds.has(requestedActive) || (requestedActive === 'custom' && tabs.custom)
+            ? requestedActive
+            : defaultId;
+        return { activeTabId, tabs };
+      }
+    }
+
+    // Migrate legacy single-draft storage if present
+    const legacyRaw = window.localStorage.getItem(LEGACY_DRAFT_STORAGE_KEY);
+    if (legacyRaw) {
+      const legacyClean = sanitizeTabState(JSON.parse(legacyRaw), 'custom');
+      if (legacyClean && legacyClean.markdown.trim()) {
+        return {
+          activeTabId: 'custom',
+          tabs: { custom: legacyClean },
+        };
+      }
+    }
+  } catch {
+    // Ignore malformed storage or privacy mode errors
+  }
+  return { activeTabId: defaultId, tabs: {} };
+}
+
+function saveWorkspaceToStorage(activeTabId: string, tabs: Record<string, SavedTabState>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const serializedTabs: Record<string, SavedTabState> = {};
+    for (const [id, tab] of Object.entries(tabs)) {
+      serializedTabs[id] = {
+        markdown: tab.markdown,
+        fileName: tab.fileName,
+        options: stripNonSerializableOptions(tab.options),
+      };
+    }
+    const payload: SavedWorkspace = { activeTabId, tabs: serializedTabs };
+    window.localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export default function App() {
+  const initialWorkspace = useMemo(() => loadSavedWorkspace(), []);
+  const initialTabState = useMemo(
+    () =>
+      initialWorkspace.tabs[initialWorkspace.activeTabId] ??
+      buildDefaultTabState(initialWorkspace.activeTabId),
+    [initialWorkspace],
+  );
+
+  const tabsRef = useRef<Record<string, SavedTabState>>({ ...initialWorkspace.tabs });
+  const [hasCustomTab, setHasCustomTab] = useState(() => Boolean(initialWorkspace.tabs.custom));
+  const [selectedSampleId, setSelectedSampleId] = useState(initialWorkspace.activeTabId);
   const [documentSwitchSeq, setDocumentSwitchSeq] = useState(0);
-  const [markdown, setMarkdown] = useState(initialSample.markdown);
-  const [fileName, setFileName] = useState('papermd-document');
-  const [options, setOptions] = useState<MarkdownDocxOptions>({
-    preset: initialSample.preset,
-    gfm: true,
-    math: { engine: 'katex', libreOfficeCompat: false },
-    ...(initialSample.options ?? {}),
-  });
+  const [markdown, setMarkdown] = useState(initialTabState.markdown);
+  const [fileName, setFileName] = useState(initialTabState.fileName);
+  const [options, setOptions] = useState<MarkdownDocxOptions>(initialTabState.options);
 
   const [docxBytes, setDocxBytes] = useState<Uint8Array | null>(null);
-  const [mathExpressions, setMathExpressions] = useState<PreviewMathExpression[]>([]);
+  const [scopedMath, setScopedMath] = useState<ScopedPreviewMathExpressions>({
+    all: [],
+    body: [],
+    footnotes: [],
+  });
   const [warnings, setWarnings] = useState<PaperMdWarning[]>([]);
   const [showWarnings, setShowWarnings] = useState(false);
   const [convertError, setConvertError] = useState<string | null>(null);
   const [isRendering, setIsRendering] = useState(false);
+  const [batchStatus, setBatchStatus] = useState<{ label: string; busy: boolean } | null>(null);
 
   const [zoom, setZoom] = useState(DEFAULT_PREVIEW_ZOOM);
   // Minimized by default on full window for maximum editor + preview room
@@ -136,9 +266,20 @@ export default function App() {
   const imageAssetsRef = useRef<Map<string, MarkdownImageItem>>(new Map());
   // Persistent in-memory image cache so repeated edits never re-fetch or re-decode images
   const imageCacheRef = useRef<Map<string, MarkdownImageItem>>(new Map());
+  // Deduplicate concurrent fetches for the same URL and negatively cache recent 404/network failures (30s TTL)
+  const inFlightRef = useRef<Map<string, Promise<MarkdownImageItem | null>>>(new Map());
+  const failedImageTimestampsRef = useRef<Map<string, number>>(new Map());
   const assetCounterRef = useRef(0);
   const [assetVersion, setAssetVersion] = useState(0);
 
+  const activeStateRef = useRef<{ tabId: string; markdown: string; fileName: string; options: MarkdownDocxOptions }>({
+    tabId: initialWorkspace.activeTabId,
+    markdown: initialTabState.markdown,
+    fileName: initialTabState.fileName,
+    options: initialTabState.options,
+  });
+  activeStateRef.current = { tabId: selectedSampleId, markdown, fileName, options };
+  const batchClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const renderSeqRef = useRef(0);
   const immediateRenderRef = useRef(true);
   const hydratedOnboardingRef = useRef(false);
@@ -174,7 +315,53 @@ export default function App() {
     else root.classList.remove('dark');
   }, [darkMode]);
 
-  // Combined image resolver: resolves local asset:// attachments first, then cached/remote images
+  // Clean up batch status timer on unmount
+  useEffect(() => {
+    return () => {
+      if (batchClearTimerRef.current !== null) {
+        clearTimeout(batchClearTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Persist per-tab content, filename, and options to localStorage so switching tabs or refreshing never loses edits
+  useEffect(() => {
+    tabsRef.current[selectedSampleId] = {
+      markdown,
+      fileName,
+      options: stripNonSerializableOptions(options),
+    };
+    const timer = setTimeout(() => {
+      saveWorkspaceToStorage(selectedSampleId, tabsRef.current);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [selectedSampleId, markdown, fileName, options]);
+
+  // Flush active tab synchronously on page hide / unload so edits made right before refresh are never lost
+  useEffect(() => {
+    const flushNow = () => {
+      const cur = activeStateRef.current;
+      tabsRef.current[cur.tabId] = {
+        markdown: cur.markdown,
+        fileName: cur.fileName,
+        options: stripNonSerializableOptions(cur.options),
+      };
+      saveWorkspaceToStorage(cur.tabId, tabsRef.current);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    window.addEventListener('beforeunload', flushNow);
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
+  // Combined image resolver: resolves local asset:// attachments first, then cached/deduped remote images
   const playgroundImageResolver = useMemo<ImageResolver>(
     () => ({
       async resolve(src, alt, title, ctx) {
@@ -189,15 +376,49 @@ export default function App() {
         }
         const cached = imageCacheRef.current.get(src);
         if (cached) return cached;
-        const resolved = await browserImageResolver.resolve(src, alt, title, ctx);
-        if (resolved) {
-          if (imageCacheRef.current.size >= 60) {
-            const oldestKey = imageCacheRef.current.keys().next().value;
-            if (oldestKey !== undefined) imageCacheRef.current.delete(oldestKey);
+
+        const failedAt = failedImageTimestampsRef.current.get(src);
+        if (failedAt !== undefined) {
+          if (Date.now() - failedAt < 30_000) {
+            ctx.warn?.({
+              code: 'MISSING_IMAGE',
+              message: `Image unavailable (cached failure): "${src}"`,
+            });
+            return null;
           }
-          imageCacheRef.current.set(src, resolved);
+          failedImageTimestampsRef.current.delete(src);
         }
-        return resolved;
+
+        const existingPromise = inFlightRef.current.get(src);
+        if (existingPromise) {
+          return existingPromise;
+        }
+
+        const fetchPromise = browserImageResolver
+          .resolve(src, alt, title, ctx)
+          .then((resolved) => {
+            if (resolved) {
+              failedImageTimestampsRef.current.delete(src);
+              if (imageCacheRef.current.size >= 60) {
+                const oldestKey = imageCacheRef.current.keys().next().value;
+                if (oldestKey !== undefined) imageCacheRef.current.delete(oldestKey);
+              }
+              imageCacheRef.current.set(src, resolved);
+            } else {
+              failedImageTimestampsRef.current.set(src, Date.now());
+            }
+            return resolved;
+          })
+          .catch((err) => {
+            failedImageTimestampsRef.current.set(src, Date.now());
+            throw err;
+          })
+          .finally(() => {
+            inFlightRef.current.delete(src);
+          });
+
+        inFlightRef.current.set(src, fetchPromise);
+        return fetchPromise;
       },
     }),
     [],
@@ -236,7 +457,7 @@ export default function App() {
             prebaked.manifest.fingerprint === computeOnboardingFingerprint(markdown, options)
           ) {
             const ir = parseMarkdownToIr(markdown, options);
-            setMathExpressions(extractMathExpressionsFromIr(ir, options.ignoreFootnote));
+            setScopedMath(extractScopedMathExpressionsFromIr(ir, options.ignoreFootnote));
             setDocxBytes(prebaked.bytes);
             setWarnings([]);
             setShowWarnings(false);
@@ -277,7 +498,7 @@ export default function App() {
         });
         const bytes = await converter.toUint8Array();
         if (seq !== renderSeqRef.current) return;
-        setMathExpressions(extractMathExpressionsFromIr(converter.ir, options.ignoreFootnote));
+        setScopedMath(extractScopedMathExpressionsFromIr(converter.ir, options.ignoreFootnote));
         setDocxBytes(bytes);
         setWarnings([...converter.warnings]);
         if (converter.warnings.length === 0) {
@@ -302,9 +523,11 @@ export default function App() {
       };
     }
 
+    const debounceMs =
+      markdown.length < 15_000 ? 110 : markdown.length < 60_000 ? 260 : 480;
     const timer = setTimeout(() => {
       void runConversion();
-    }, 110);
+    }, debounceMs);
 
     return () => {
       clearTimeout(timer);
@@ -346,7 +569,7 @@ export default function App() {
 
   const handleDownloadDocx = useCallback(async () => {
     let bytes = docxBytes;
-    if (!bytes) {
+    if (!bytes || options.deterministic || options.fixedTimestamp) {
       const converter = new MarkdownDocx(markdown, {
         ...options,
         imageResolver: playgroundImageResolver,
@@ -384,24 +607,54 @@ export default function App() {
   }, [markdown]);
 
   const handleSampleSelect = (sampleId: string) => {
-    const sample = PLAYGROUND_SAMPLES.find((s) => s.id === sampleId);
-    if (!sample) return;
+    if (sampleId === selectedSampleId) return;
+    if (sampleId !== 'custom' && !PLAYGROUND_SAMPLES.some((s) => s.id === sampleId)) {
+      return;
+    }
+
+    // Save current tab state immediately before navigating away
+    tabsRef.current[selectedSampleId] = {
+      markdown,
+      fileName,
+      options: stripNonSerializableOptions(options),
+    };
+
+    const nextTab = tabsRef.current[sampleId] ?? buildDefaultTabState(sampleId);
+    saveWorkspaceToStorage(sampleId, tabsRef.current);
+
     immediateRenderRef.current = true;
-    setSelectedSampleId(sample.id);
+    setSelectedSampleId(sampleId);
     setDocumentSwitchSeq((n) => n + 1);
     lastCaretOffsetRef.current = null;
     setEditorCursorSignal(null);
-    setMarkdown(sample.markdown);
-    setFileName(sample.id);
-    setOptions({
-      preset: sample.preset,
-      gfm: true,
-      math: { engine: 'katex', libreOfficeCompat: false },
-      ...(sample.options ?? {}),
-    });
+    setMarkdown(nextTab.markdown);
+    setFileName(nextTab.fileName);
+    setOptions(nextTab.options);
   };
 
-  // Insert or wrap text at the current textarea selection/caret
+  const currentSampleDefault = useMemo(
+    () => PLAYGROUND_SAMPLES.find((s) => s.id === selectedSampleId) ?? null,
+    [selectedSampleId],
+  );
+  const isCurrentSampleModified = Boolean(
+    currentSampleDefault && markdown !== currentSampleDefault.markdown,
+  );
+
+  const handleResetCurrentSample = () => {
+    if (!currentSampleDefault) return;
+    const fresh = buildDefaultTabState(currentSampleDefault.id);
+    tabsRef.current[currentSampleDefault.id] = fresh;
+    saveWorkspaceToStorage(currentSampleDefault.id, tabsRef.current);
+    immediateRenderRef.current = true;
+    setMarkdown(fresh.markdown);
+    setFileName(fresh.fileName);
+    setOptions(fresh.options);
+    setDocumentSwitchSeq((n) => n + 1);
+    lastCaretOffsetRef.current = null;
+    setEditorCursorSignal(null);
+  };
+
+  // Insert or wrap text at the current textarea selection/caret while preserving native Ctrl+Z undo stack
   const insertAtCursor = useCallback(
     (prefix: string, suffix = '', placeholder = '') => {
       const el = textareaRef.current;
@@ -414,18 +667,90 @@ export default function App() {
       const start = el.selectionStart ?? markdown.length;
       const end = el.selectionEnd ?? markdown.length;
       const selected = markdown.slice(start, end) || placeholder;
-      const nextValue = `${markdown.slice(0, start)}${prefix}${selected}${suffix}${markdown.slice(end)}`;
-      const caretEnd = start + prefix.length + selected.length;
-      setMarkdown(nextValue);
+      const replacement = `${prefix}${selected}${suffix}`;
+      const nextValue = `${markdown.slice(0, start)}${replacement}${markdown.slice(end)}`;
+      const selStart = start + prefix.length;
+      const caretEnd = selStart + selected.length;
+
+      el.focus();
+      el.setSelectionRange(start, end);
+      let insertedViaExec = false;
+      try {
+        if (typeof document.execCommand === 'function') {
+          insertedViaExec = document.execCommand('insertText', false, replacement);
+        }
+      } catch {
+        insertedViaExec = false;
+      }
+
+      if (!insertedViaExec || el.value !== nextValue) {
+        setMarkdown(nextValue);
+      } else {
+        setMarkdown(el.value);
+      }
       emitEditorCursor(caretEnd, false, true);
 
       requestAnimationFrame(() => {
         el.focus();
-        const selStart = start + prefix.length;
-        el.setSelectionRange(selStart, selStart + selected.length);
+        el.setSelectionRange(selStart, caretEnd);
       });
     },
     [markdown, emitEditorCursor],
+  );
+
+  // Convert 2+ Markdown files with current options and bundle into a single papermd-batch.zip download
+  const runBatchZipExport = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      if (batchClearTimerRef.current !== null) {
+        clearTimeout(batchClearTimerRef.current);
+        batchClearTimerRef.current = null;
+      }
+
+      setBatchStatus({ label: `Batch 0/${files.length}…`, busy: true });
+      try {
+        const zip = new JSZip();
+        const usedNames = new Map<string, number>();
+
+        for (let i = 0; i < files.length; i++) {
+          setBatchStatus({ label: `Batch ${i + 1}/${files.length}…`, busy: true });
+          const text = await files[i].text();
+          const rawBase =
+            files[i].name.replace(/\.(md|markdown|txt)$/i, '').trim() || `document-${i + 1}`;
+          const lowerKey = rawBase.toLowerCase();
+          const seen = usedNames.get(lowerKey) ?? 0;
+          usedNames.set(lowerKey, seen + 1);
+          const docxName = seen === 0 ? `${rawBase}.docx` : `${rawBase}-${seen + 1}.docx`;
+
+          const converter = new MarkdownDocx(text, {
+            ...options,
+            imageResolver: playgroundImageResolver,
+          });
+          const bytes = await converter.toUint8Array();
+          zip.file(docxName, bytes);
+        }
+
+        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        const url = URL.createObjectURL(zipBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'papermd-batch.zip';
+        a.click();
+        URL.revokeObjectURL(url);
+
+        setBatchStatus({ label: `Exported ${files.length} files (.zip)`, busy: false });
+        batchClearTimerRef.current = setTimeout(() => {
+          setBatchStatus(null);
+          batchClearTimerRef.current = null;
+        }, 2800);
+      } catch (err) {
+        setBatchStatus(null);
+        setConvertError(
+          `Batch export error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    },
+    [options, playgroundImageResolver],
   );
 
   // Decode a local image File/Blob, store it as asset://, and insert Markdown image syntax at caret
@@ -446,8 +771,22 @@ export default function App() {
 
   const loadMarkdownFile = async (file: File) => {
     const text = await file.text();
+    const nextFileName = file.name.replace(/\.(md|markdown|txt)$/i, '') || 'document';
+    // Preserve current tab before switching to the uploaded file tab
+    tabsRef.current[selectedSampleId] = {
+      markdown,
+      fileName,
+      options: stripNonSerializableOptions(options),
+    };
+    tabsRef.current.custom = {
+      markdown: text,
+      fileName: nextFileName,
+      options: stripNonSerializableOptions(options),
+    };
+    saveWorkspaceToStorage('custom', tabsRef.current);
+    setHasCustomTab(true);
     setMarkdown(text);
-    setFileName(file.name.replace(/\.(md|markdown|txt)$/i, '') || 'document');
+    setFileName(nextFileName);
     setSelectedSampleId('custom');
     setDocumentSwitchSeq((n) => n + 1);
     lastCaretOffsetRef.current = null;
@@ -455,8 +794,12 @@ export default function App() {
   };
 
   const handleFileInputChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) await loadMarkdownFile(file);
+    const files = Array.from(e.target.files ?? []);
+    if (files.length >= 2) {
+      void runBatchZipExport(files);
+    } else if (files.length === 1) {
+      await loadMarkdownFile(files[0]);
+    }
     e.target.value = '';
   };
 
@@ -474,9 +817,13 @@ export default function App() {
     const files = Array.from(e.dataTransfer.files ?? []);
     if (files.length === 0) return;
 
-    const mdFile = files.find((f) => /\.(md|markdown|txt)$/i.test(f.name));
-    if (mdFile) {
-      await loadMarkdownFile(mdFile);
+    const mdFiles = files.filter((f) => /\.(md|markdown|txt)$/i.test(f.name));
+    if (mdFiles.length >= 2) {
+      await runBatchZipExport(mdFiles);
+      return;
+    }
+    if (mdFiles.length === 1) {
+      await loadMarkdownFile(mdFiles[0]);
       return;
     }
 
@@ -502,6 +849,34 @@ export default function App() {
     }
   };
 
+  const handleEditorKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape' && !showConfigModal && !showWarnings) {
+      e.currentTarget.blur();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+      const lower = e.key.toLowerCase();
+      if (lower === 'b') {
+        e.preventDefault();
+        insertAtCursor('**', '**', 'bold text');
+        return;
+      }
+      if (lower === 'i') {
+        e.preventDefault();
+        insertAtCursor('*', '*', 'italic text');
+        return;
+      }
+      if (lower === 'k') {
+        e.preventDefault();
+        insertAtCursor('[', '](https://example.com)', 'link text');
+        return;
+      }
+    }
+    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      e.preventDefault();
+      insertAtCursor('  ');
+    }
+  };
   const handleDividerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDraggingSplit(true);
@@ -551,6 +926,19 @@ export default function App() {
               {sample.label}
             </button>
           ))}
+          {(hasCustomTab || selectedSampleId === 'custom') && (
+            <button
+              type="button"
+              onClick={() => handleSampleSelect('custom')}
+              className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 cursor-pointer ${
+                selectedSampleId === 'custom'
+                  ? 'border-blue-700 dark:border-blue-500 text-slate-950 dark:text-white'
+                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              {tabsRef.current.custom?.fileName || 'Custom File'}
+            </button>
+          )}
         </nav>
 
         {/* Zone 3: Primary Export Action + quiet utility triggers */}
@@ -650,7 +1038,11 @@ export default function App() {
                       {s.label}
                     </option>
                   ))}
-                  {selectedSampleId === 'custom' && <option value="custom">Uploaded File</option>}
+                  {(hasCustomTab || selectedSampleId === 'custom') && (
+                    <option value="custom">
+                      {tabsRef.current.custom?.fileName || 'Uploaded File'}
+                    </option>
+                  )}
                 </select>
                 <span className="hidden md:inline font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                   Markdown
@@ -692,6 +1084,31 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                {batchStatus && (
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800 whitespace-nowrap"
+                  >
+                    {batchStatus.busy && (
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    )}
+                    <span>{batchStatus.label}</span>
+                  </span>
+                )}
+
+                {isCurrentSampleModified && !batchStatus && (
+                  <button
+                    type="button"
+                    onClick={handleResetCurrentSample}
+                    title="Reset this tab back to its default sample text"
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                    Reset sample
+                  </button>
+                )}
+
                 <div className="hidden xl:flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-0.5 text-xs">
                   <input
                     type="text"
@@ -703,12 +1120,16 @@ export default function App() {
                   <span className="text-slate-400 dark:text-slate-500 select-none">.docx</span>
                 </div>
 
-                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors whitespace-nowrap">
+                <label
+                  title="Open a .md file, or select 2+ .md files to batch export as .zip"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 sm:py-1 text-xs font-medium rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors whitespace-nowrap"
+                >
                   <Upload className="w-3.5 h-3.5" aria-hidden="true" />
                   Open .md
                   <input
                     type="file"
                     accept=".md,.markdown,.txt"
+                    multiple
                     onChange={handleFileInputChange}
                     className="sr-only"
                   />
@@ -874,6 +1295,7 @@ export default function App() {
               ref={textareaRef}
               aria-label="Markdown source input"
               value={markdown}
+              onKeyDown={handleEditorKeyDown}
               onChange={(e) => {
                 const nextValue = e.target.value;
                 const nextOffset = e.target.selectionStart ?? nextValue.length;
@@ -952,7 +1374,9 @@ export default function App() {
               documentKey={`${selectedSampleId}:${documentSwitchSeq}`}
               markdown={markdown}
               editorCursorSignal={editorCursorSignal}
-              mathExpressions={mathExpressions}
+              mathExpressions={scopedMath.all}
+              bodyMathExpressions={scopedMath.body}
+              footnoteMathExpressions={scopedMath.footnotes}
               mathEngine={options.math?.engine ?? 'katex'}
               libreOfficeCompat={!!options.math?.libreOfficeCompat}
               katexOptions={options.math?.katexOptions}

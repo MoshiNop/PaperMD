@@ -1,5 +1,6 @@
 import hljs from 'highlight.js';
 import { TextRun } from 'docx';
+import { buildFontObject, sanitizeXmlText, type ScriptProfile } from './scripts';
 import type { CodeHighlightOptions, IMarkdownTheme } from './types';
 
 export interface HighlightToken {
@@ -117,6 +118,39 @@ export function parseHighlightedHtml(html: string, defaultColor: string): Highli
   return tokens;
 }
 
+const MAX_HIGHLIGHT_CACHE = 250;
+const highlightCache = new Map<string, HighlightToken[][]>();
+
+function cloneTokenLines(lines: HighlightToken[][]): HighlightToken[][] {
+  return lines.map((line) => line.map((tok) => ({ ...tok })));
+}
+
+function expandTabs(line: string, tabWidth = 4): string {
+  if (!line.includes('\t')) return line;
+  let out = '';
+  let col = 0;
+  for (const ch of line) {
+    if (ch === '\t') {
+      const spaces = tabWidth - (col % tabWidth);
+      out += ' '.repeat(spaces);
+      col += spaces;
+    } else {
+      out += ch;
+      col += 1;
+    }
+  }
+  return out;
+}
+
+function sanitizeAndExpandCode(code: string): string {
+  const sanitized = sanitizeXmlText(code).replace(/\r\n?/g, '\n');
+  if (!sanitized.includes('\t')) return sanitized;
+  return sanitized
+    .split('\n')
+    .map((line) => expandTabs(line, 4))
+    .join('\n');
+}
+
 /**
  * Highlight source code into per-line arrays of colored HighlightToken objects.
  */
@@ -126,13 +160,26 @@ export function highlightCodeToLines(
   defaultColor: string,
   enabled: boolean,
 ): HighlightToken[][] {
+  const sanitizedCode = sanitizeAndExpandCode(code);
+  const normalizedLang = lang?.trim().toLowerCase() ?? '';
+  const cacheKey = `${enabled}:${normalizedLang}:${defaultColor}:${sanitizedCode}`;
+
+  const cached = highlightCache.get(cacheKey);
+  if (cached !== undefined) {
+    highlightCache.delete(cacheKey);
+    highlightCache.set(cacheKey, cached);
+    return cloneTokenLines(cached);
+  }
+
   let html: string | null = null;
 
-  if (enabled && lang && lang.trim()) {
-    const normalized = lang.trim().toLowerCase();
+  if (enabled && normalizedLang) {
     try {
-      if (hljs.getLanguage(normalized)) {
-        html = hljs.highlight(code, { language: normalized, ignoreIllegals: true }).value;
+      if (hljs.getLanguage(normalizedLang)) {
+        html = hljs.highlight(sanitizedCode, {
+          language: normalizedLang,
+          ignoreIllegals: true,
+        }).value;
       }
     } catch {
       html = null;
@@ -141,7 +188,7 @@ export function highlightCodeToLines(
 
   const rawTokens: HighlightToken[] = html
     ? parseHighlightedHtml(html, defaultColor)
-    : [{ text: code, color: defaultColor }];
+    : [{ text: sanitizedCode, color: defaultColor }];
 
   const lines: HighlightToken[][] = [[]];
   for (const tok of rawTokens) {
@@ -157,32 +204,42 @@ export function highlightCodeToLines(
     }
   }
 
-  return lines;
+  if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) {
+    const oldestKey = highlightCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      highlightCache.delete(oldestKey);
+    }
+  }
+  highlightCache.set(cacheKey, lines);
+
+  return cloneTokenLines(lines);
 }
 
 /**
- * Wrap long code lines at maxLen characters while preserving token colors.
+ * Wrap long code lines at maxLen Unicode code points while preserving token colors
+ * and never splitting UTF-16 emoji/CJK surrogate pairs.
  */
 function wrapCodeLine(tokens: HighlightToken[], maxLen: number): HighlightToken[][] {
   if (maxLen <= 0) return [tokens];
-  const totalLen = tokens.reduce((sum, t) => sum + t.text.length, 0);
+  const totalLen = tokens.reduce((sum, t) => sum + Array.from(t.text).length, 0);
   if (totalLen <= maxLen) return [tokens];
 
   const wrapped: HighlightToken[][] = [[]];
   let currentLen = 0;
 
   for (const tok of tokens) {
-    let remaining = tok.text;
-    while (remaining.length > 0) {
+    let chars = Array.from(tok.text);
+    while (chars.length > 0) {
       const space = maxLen - currentLen;
-      if (remaining.length <= space) {
-        wrapped[wrapped.length - 1].push({ ...tok, text: remaining });
-        currentLen += remaining.length;
-        remaining = '';
+      if (chars.length <= space) {
+        wrapped[wrapped.length - 1].push({ ...tok, text: chars.join('') });
+        currentLen += chars.length;
+        chars = [];
       } else {
-        const slice = remaining.slice(0, Math.max(1, space));
+        const take = Math.max(1, space);
+        const slice = chars.slice(0, take).join('');
         wrapped[wrapped.length - 1].push({ ...tok, text: slice });
-        remaining = remaining.slice(slice.length);
+        chars = chars.slice(take);
         wrapped.push([]);
         currentLen = 0;
       }
@@ -194,7 +251,7 @@ function wrapCodeLine(tokens: HighlightToken[], maxLen: number): HighlightToken[
 
 /**
  * Build docx TextRun[] for a fenced code block with optional syntax highlighting,
- * line numbers, and long-line wrapping.
+ * line numbers, surrogate-safe long-line wrapping, and complex-script font slots.
  */
 export function buildCodeRuns(
   code: string,
@@ -202,6 +259,7 @@ export function buildCodeRuns(
   theme: IMarkdownTheme,
   opts?: boolean | CodeHighlightOptions,
   forceLineNumbers?: boolean,
+  scriptProfile?: ScriptProfile,
 ): TextRun[] {
   const normalized: CodeHighlightOptions =
     typeof opts === 'boolean'
@@ -216,6 +274,12 @@ export function buildCodeRuns(
   const showLineNumbers = forceLineNumbers ?? !!normalized.lineNumbers;
   const effectiveMaxLen = normalized.maxLineLength ?? (showLineNumbers ? 64 : 72);
   const codeFont = theme.codeFont || 'Courier New';
+  const fontObj =
+    buildFontObject(
+      codeFont,
+      theme.csFont ?? scriptProfile?.csFont,
+      theme.eastAsiaFont ?? scriptProfile?.eastAsiaFont,
+    ) ?? codeFont;
   const codeSizeHalfPt = (theme.codeSize ?? 11) * 2;
   const lines = highlightCodeToLines(code, lang, theme.code, normalized.enabled ?? true);
   const gutterWidth = String(lines.length).length;
@@ -240,7 +304,7 @@ export function buildCodeRuns(
         runs.push(
           new TextRun({
             text: label,
-            font: codeFont,
+            font: fontObj,
             size: codeSizeHalfPt,
             color: '8C959F',
             break: needsBreak ? 1 : undefined,
@@ -251,7 +315,7 @@ export function buildCodeRuns(
           runs.push(
             new TextRun({
               text: '',
-              font: codeFont,
+              font: fontObj,
               size: codeSizeHalfPt,
               break: 1,
             }),
@@ -265,7 +329,7 @@ export function buildCodeRuns(
           runs.push(
             new TextRun({
               text: '',
-              font: codeFont,
+              font: fontObj,
               size: codeSizeHalfPt,
             }),
           );
@@ -277,7 +341,7 @@ export function buildCodeRuns(
         runs.push(
           new TextRun({
             text: tok.text,
-            font: codeFont,
+            font: fontObj,
             size: codeSizeHalfPt,
             color: tok.color ?? theme.code,
             bold: tok.bold,
@@ -293,7 +357,7 @@ export function buildCodeRuns(
     runs.push(
       new TextRun({
         text: '',
-        font: codeFont,
+        font: fontObj,
         size: codeSizeHalfPt,
         color: theme.code,
       }),

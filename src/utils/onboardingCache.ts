@@ -1,9 +1,6 @@
 import JSZip from 'jszip';
-import {
-  getDiagramCacheKey,
-  parseMarkdownToIr,
-  seedDiagramCache,
-} from '../core/entry-browser';
+import { getDiagramCacheKey, seedDiagramCache } from '../core/diagrams-browser';
+import { parseMarkdownToIr } from '../core/parser';
 import type {
   DiagramOptions,
   MarkdownDocxOptions,
@@ -35,7 +32,7 @@ export function computeOnboardingFingerprint(
   markdown: string,
   options: MarkdownDocxOptions,
 ): string {
-  const payload = JSON.stringify({
+  const payloadObj: Record<string, unknown> = {
     markdown,
     preset: options.preset ?? 'default',
     gfm: options.gfm ?? true,
@@ -54,7 +51,24 @@ export function computeOnboardingFingerprint(
     htmlMode: options.htmlMode ?? 'safe',
     footnoteMode: options.footnoteMode ?? 'footnotes',
     dir: options.dir ?? 'ltr',
-  });
+  };
+
+  // Append extra option fields ONLY when non-empty/truthy so default options
+  // preserve the exact FNV-1a fingerprint in public/samples/onboarding-manifest.json.
+  if (options.breaks) payloadObj.breaks = true;
+  if (options.pedantic) payloadObj.pedantic = true;
+  if (options.lang) payloadObj.lang = options.lang;
+  if (options.landscapeWideTables) {
+    payloadObj.landscapeWideTables = options.landscapeWideTables;
+  }
+  if (options.document && Object.keys(options.document).length > 0) {
+    payloadObj.document = options.document;
+  }
+  if (options.referenceDoc) {
+    payloadObj.referenceDoc = options.referenceDoc.byteLength;
+  }
+
+  const payload = JSON.stringify(payloadObj);
 
   let hash = 0x811c9dc5;
   for (let i = 0; i < payload.length; i++) {

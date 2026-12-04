@@ -1,7 +1,9 @@
+import { lookup as dnsLookupCallback, type LookupOptions } from 'node:dns';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
 import { imageSize } from 'image-size';
 import {
@@ -55,12 +57,23 @@ async function assertResolvedHostSafe(
   const blockPrivate = security?.blockPrivateIps ?? true;
   if (!blockPrivate) return { ok: true };
 
-  if (isPrivateIpAddress(hostname)) {
-    return { ok: false, reason: `Blocked private IP/host "${hostname}"` };
+  const cleanHost = hostname.replace(/^\[|\]$/g, '');
+  if (isPrivateIpAddress(cleanHost)) {
+    return { ok: false, reason: `Blocked private IP/host "${hostname}" (SSRF protection)` };
+  }
+
+  if (net.isIP(cleanHost) !== 0) {
+    return { ok: true };
   }
 
   try {
-    const records = await dns.lookup(hostname, { all: true });
+    const records = await dns.lookup(cleanHost, { all: true });
+    if (!records || records.length === 0) {
+      return {
+        ok: false,
+        reason: `DNS lookup returned no addresses for "${hostname}"`,
+      };
+    }
     for (const rec of records) {
       if (isPrivateIpAddress(rec.address)) {
         return {
@@ -69,10 +82,47 @@ async function assertResolvedHostSafe(
         };
       }
     }
-  } catch {
-    // DNS failure will be handled naturally by the HTTP request error
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `DNS lookup failed for "${hostname}": ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
   return { ok: true };
+}
+
+function createSafeLookup(): http.RequestOptions['lookup'] {
+  return (hostname, options, callback) => {
+    const optsObj: LookupOptions =
+      typeof options === 'number' ? { family: options } : (options ?? {});
+    dnsLookupCallback(hostname, { ...optsObj, all: true }, (err, addresses) => {
+      if (err) {
+        callback(err, '' as never);
+        return;
+      }
+      const list = Array.isArray(addresses) ? addresses : [];
+      if (list.length === 0) {
+        callback(new Error(`DNS lookup returned no addresses for "${hostname}"`), '' as never);
+        return;
+      }
+      for (const entry of list) {
+        if (isPrivateIpAddress(entry.address)) {
+          callback(
+            new Error(
+              `Host "${hostname}" resolved to private IP "${entry.address}" (SSRF protection)`,
+            ),
+            '' as never,
+          );
+          return;
+        }
+      }
+      if (optsObj.all) {
+        callback(null, list as never);
+      } else {
+        callback(null, list[0].address, list[0].family);
+      }
+    });
+  };
 }
 
 export async function fetchRemoteBufferSecure(
@@ -95,6 +145,8 @@ export async function fetchRemoteBufferSecure(
     throw new Error(dnsCheck.reason);
   }
 
+  const blockPrivate = security?.blockPrivateIps ?? true;
+  const cleanHost = check.url.hostname.replace(/^\[|\]$/g, '');
   const timeoutMs = security?.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS;
   const maxBytes = security?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
 
@@ -104,6 +156,7 @@ export async function fetchRemoteBufferSecure(
       check.url.toString(),
       {
         timeout: timeoutMs,
+        lookup: blockPrivate && net.isIP(cleanHost) === 0 ? createSafeLookup() : undefined,
         headers: {
           'User-Agent': 'PaperMD/1.0',
           Accept: 'image/png,image/jpeg,image/gif,image/bmp,image/webp,image/svg+xml,*/*;q=0.5',
@@ -188,6 +241,8 @@ export const nodeImageResolver: ImageResolver = {
       let buffer: Buffer;
       let contentType: string | undefined;
 
+      let extHintSrc = src;
+
       if (isHttpUrl(src)) {
         const fetched = await fetchRemoteBufferSecure(src, ctx.security);
         buffer = fetched.buffer;
@@ -201,7 +256,15 @@ export const nodeImageResolver: ImageResolver = {
           ctx.cache?.set(src, null);
           return null;
         }
-        const safe = resolveSafeLocalPath(src, ctx.security?.baseDir ?? ctx.baseDir);
+        const strippedLocalSrc = src.split('#')[0].split('?')[0];
+        let decodedLocalSrc = strippedLocalSrc;
+        try {
+          decodedLocalSrc = decodeURIComponent(strippedLocalSrc);
+        } catch {
+          decodedLocalSrc = strippedLocalSrc;
+        }
+        extHintSrc = decodedLocalSrc;
+        const safe = resolveSafeLocalPath(decodedLocalSrc, ctx.security?.baseDir ?? ctx.baseDir);
         if (!safe.ok) {
           ctx.warn?.({
             code: 'PATH_TRAVERSAL_BLOCKED',
@@ -227,17 +290,20 @@ export const nodeImageResolver: ImageResolver = {
 
       const rawBytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
       const sniffedExt = sniffImageFormat(rawBytes);
-      const ext = sniffedExt ?? getImageExtension(src, contentType);
+      const ext = sniffedExt ?? getImageExtension(extHintSrc, contentType);
 
       if (ext === 'svg') {
-        const dims = parseSvgDimensions(buffer.toString('utf8'));
-        ctx.warn?.({
-          code: 'SVG_FALLBACK',
-          message: `SVG image "${src}" converted using fallback placeholder in Node runtime`,
-        });
+        const svgText = buffer.toString('utf8');
+        const dims = parseSvgDimensions(svgText);
+        const svgBytes = /<svg\b[^>]*\bxmlns=/i.test(svgText)
+          ? rawBytes
+          : new TextEncoder().encode(
+              svgText.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"'),
+            );
         const item: MarkdownImageItem = {
-          type: 'png',
-          data: createFallbackPngBytes(),
+          type: 'svg',
+          data: svgBytes,
+          fallbackPng: createFallbackPngBytes(),
           width: dims.width,
           height: dims.height,
         };
@@ -262,7 +328,7 @@ export const nodeImageResolver: ImageResolver = {
         }
       }
 
-      const finalExt = sniffedExt ?? getImageExtension(src, detectedType || contentType);
+      const finalExt = sniffedExt ?? getImageExtension(extHintSrc, detectedType || contentType);
       if (!finalExt || finalExt === 'webp' || finalExt === 'svg') {
         ctx.warn?.({
           code: 'MISSING_IMAGE',

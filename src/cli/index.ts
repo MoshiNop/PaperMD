@@ -3,7 +3,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Command } from 'commander';
 import YAML from 'yaml';
-import { MarkdownDocx, type MarkdownDocxOptions, PaperMdError, type ThemePresetName } from '../core/entry-node';
+import {
+  MarkdownDocx,
+  type MarkdownDocxOptions,
+  nodeDiagramRenderer,
+  PaperMdError,
+  type PaperMdWarning,
+  type ThemePresetName,
+} from '../core/entry-node';
 import { CONFIG_HELP, HELP_FOOTER, THEME_HELP } from './help-texts';
 
 export const EXIT_OK = 0;
@@ -21,6 +28,7 @@ interface CliFlags {
   pageSize?: 'A4' | 'Letter' | 'Legal' | 'A5';
   orientation?: 'portrait' | 'landscape';
   referenceDoc?: string;
+  diagrams?: boolean;
   watch?: boolean;
   strict?: boolean;
   quiet?: boolean;
@@ -60,7 +68,7 @@ function globToRegExp(pattern: string): RegExp {
     }
   }
   regexStr += '$';
-  return new RegExp(regexStr);
+  return new RegExp(regexStr, process.platform === 'win32' ? 'i' : undefined);
 }
 
 async function walkFiles(dir: string, out: string[] = []): Promise<string[]> {
@@ -95,17 +103,37 @@ async function expandInputPatterns(patterns: string[]): Promise<string[]> {
     }
     const baseParts = pat.split(/[*?]/)[0];
     const searchRoot = baseParts.includes('/') || baseParts.includes(path.sep)
-      ? path.dirname(baseParts.endsWith('/') ? `${baseParts}x` : baseParts)
+      ? path.dirname(baseParts.endsWith('/') || baseParts.endsWith('\\') ? `${baseParts}x` : baseParts)
       : '.';
     const re = globToRegExp(path.resolve(pat));
     const candidates = await walkFiles(path.resolve(searchRoot));
+    const matched: string[] = [];
     for (const file of candidates) {
       if (re.test(file.replace(/\\/g, '/'))) {
-        expanded.push(file);
+        matched.push(file);
       }
     }
+    matched.sort();
+    expanded.push(...matched);
   }
   return expanded;
+}
+
+const AUTO_CONFIG_FILES = ['.papermd.json', '.papermd.yaml', '.papermd.yml'];
+
+async function discoverConfigFile(cwd: string = process.cwd()): Promise<string | null> {
+  for (const name of AUTO_CONFIG_FILES) {
+    const candidate = path.join(cwd, name);
+    try {
+      const stat = await fs.stat(candidate);
+      if (stat.isFile()) {
+        return candidate;
+      }
+    } catch {
+      // File does not exist; try next candidate
+    }
+  }
+  return null;
 }
 
 async function loadConfigFile(configPath: string): Promise<MarkdownDocxOptions> {
@@ -124,13 +152,14 @@ async function loadConfigFile(configPath: string): Promise<MarkdownDocxOptions> 
 async function buildOptions(flags: CliFlags): Promise<MarkdownDocxOptions> {
   const opts: MarkdownDocxOptions = {};
 
-  if (flags.config) {
+  const configPath = flags.config ?? (await discoverConfigFile());
+  if (configPath) {
     try {
-      const loaded = await loadConfigFile(flags.config);
+      const loaded = await loadConfigFile(configPath);
       Object.assign(opts, loaded);
     } catch (err) {
       throw new Error(
-        `Failed to load config file "${flags.config}": ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to load config file "${configPath}": ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -157,6 +186,16 @@ async function buildOptions(flags: CliFlags): Promise<MarkdownDocxOptions> {
       ...(flags.orientation ? { orientation: flags.orientation } : {}),
     };
   }
+  if (flags.diagrams === false) {
+    opts.diagrams = false;
+  }
+  const diagramsDisabled =
+    opts.diagrams === false ||
+    (typeof opts.diagrams === 'object' && opts.diagrams !== null && opts.diagrams.enabled === false);
+  if (!diagramsDisabled) {
+    opts.diagramRenderer ??= nodeDiagramRenderer;
+  }
+
   if (flags.strict) opts.strict = true;
   if (flags.deterministic) opts.deterministic = true;
 
@@ -173,6 +212,104 @@ function defaultOutputFor(inputPath: string): string {
   return replaced === inputPath ? `${inputPath}.docx` : replaced;
 }
 
+function normalizePathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function computeCommonParentDir(filePaths: string[]): string {
+  if (filePaths.length === 0) return process.cwd();
+  const splitDirs = filePaths.map((f) => {
+    const dir = path.dirname(path.resolve(f));
+    const norm = process.platform === 'win32' ? dir.toLowerCase() : dir;
+    return { rawParts: dir.split(path.sep), normParts: norm.split(path.sep) };
+  });
+
+  const first = splitDirs[0];
+  let commonLen = first.normParts.length;
+  for (let i = 1; i < splitDirs.length; i++) {
+    const cur = splitDirs[i].normParts;
+    let j = 0;
+    while (j < commonLen && j < cur.length && first.normParts[j] === cur[j]) {
+      j++;
+    }
+    commonLen = j;
+  }
+
+  if (commonLen === 0) return '';
+  const joined = first.rawParts.slice(0, commonLen).join(path.sep);
+  if (!joined && first.rawParts[0] === '') return path.sep;
+  if (/^[a-zA-Z]:$/.test(joined)) return `${joined}${path.sep}`;
+  return joined;
+}
+
+function disambiguateOutputPath(candidate: string, usedKeys: Set<string>): string {
+  let finalCandidate = candidate;
+  let key = normalizePathKey(finalCandidate);
+  if (!usedKeys.has(key)) {
+    usedKeys.add(key);
+    return finalCandidate;
+  }
+  const parsed = path.parse(candidate);
+  const ext = parsed.ext || '.docx';
+  let suffix = 2;
+  while (usedKeys.has(key)) {
+    finalCandidate = path.join(parsed.dir, `${parsed.name}-${suffix}${ext}`);
+    key = normalizePathKey(finalCandidate);
+    suffix++;
+  }
+  usedKeys.add(key);
+  return finalCandidate;
+}
+
+async function isOutputDirectoryTarget(outputFlag: string | undefined, isBatch: boolean): Promise<boolean> {
+  if (!outputFlag || outputFlag === '-') return false;
+  if (isBatch) return true;
+  if (outputFlag.endsWith('/') || outputFlag.endsWith('\\')) return true;
+  try {
+    const stat = await fs.stat(outputFlag);
+    return stat.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function buildOutputMap(inputs: string[], outputFlag: string | undefined): Promise<Map<string, string>> {
+  const outMap = new Map<string, string>();
+  const isBatch = inputs.length > 1;
+  const outputIsDir = await isOutputDirectoryTarget(outputFlag, isBatch);
+  const fileInputs = inputs.filter((f) => f !== '-');
+  const commonRoot = computeCommonParentDir(fileInputs);
+  const usedKeys = new Set<string>();
+
+  for (const inFile of inputs) {
+    if (inFile === '-') {
+      outMap.set(inFile, outputFlag ?? '-');
+      continue;
+    }
+
+    if (!outputFlag) {
+      outMap.set(inFile, disambiguateOutputPath(defaultOutputFor(inFile), usedKeys));
+      continue;
+    }
+
+    if (outputIsDir) {
+      const resolvedDefault = defaultOutputFor(path.resolve(inFile));
+      let relPath = commonRoot ? path.relative(commonRoot, resolvedDefault) : path.basename(resolvedDefault);
+      if (!relPath || relPath.startsWith('..') || path.isAbsolute(relPath)) {
+        relPath = path.basename(resolvedDefault);
+      }
+      const candidate = path.join(outputFlag, relPath);
+      outMap.set(inFile, disambiguateOutputPath(candidate, usedKeys));
+      continue;
+    }
+
+    outMap.set(inFile, outputFlag);
+  }
+
+  return outMap;
+}
+
 async function convertSingleFile(
   inputPath: string,
   outputPath: string,
@@ -184,9 +321,7 @@ async function convertSingleFile(
   const isStdout = outputPath === '-';
 
   const content = isStdin ? await readStdin() : await fs.readFile(inputPath, 'utf8');
-  if (!content.trim()) {
-    throw new Error(`[${binName}] Input ${isStdin ? 'stdin' : inputPath} is empty`);
-  }
+  const isEmptyInput = !content.trim();
 
   const fileOptions: MarkdownDocxOptions = {
     ...baseOptions,
@@ -198,6 +333,22 @@ async function convertSingleFile(
 
   const converter = new MarkdownDocx(content, fileOptions);
   const buffer = await converter.toBuffer();
+
+  const warnings: PaperMdWarning[] = [...converter.warnings];
+  if (isEmptyInput && !warnings.some((w) => w.code === 'EMPTY_INPUT')) {
+    warnings.push({
+      code: 'EMPTY_INPUT',
+      message: `Input ${isStdin ? 'stdin' : inputPath} is empty`,
+    });
+  }
+
+  if (fileOptions.strict && warnings.length > 0) {
+    throw new PaperMdError(
+      'STRICT_WARNINGS',
+      `Strict mode failed with ${warnings.length} warning(s): ${warnings.map((w) => `[${w.code}] ${w.message}`).join('; ')}`,
+      warnings,
+    );
+  }
 
   if (isStdout) {
     process.stdout.write(buffer);
@@ -217,7 +368,7 @@ async function convertSingleFile(
 
   if (!quiet) {
     console.log(`[${binName}] File ${finalOut} created successfully`);
-    for (const w of converter.warnings) {
+    for (const w of warnings) {
       console.warn(`[${binName}] Warning (${w.code}): ${w.message}`);
     }
   }
@@ -241,6 +392,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     .option('--page-size <size>', 'page size: A4, Letter, Legal, A5')
     .option('--orientation <dir>', 'page orientation: portrait, landscape')
     .option('--reference-doc <file>', 'inherit styles from a .docx or .dotx reference template')
+    .option('--no-diagrams', 'disable rendering fenced diagram blocks (Graphviz DOT, SVG)')
     .option('-w, --watch', 'watch input file(s) and reconvert on change')
     .option('--strict', 'fail with exit code 2 if any conversion warnings occur')
     .option('-q, --quiet', 'suppress non-error console output')
@@ -270,26 +422,24 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     const inputs = rawInputs ? await expandInputPatterns(rawInputs) : isStdinMode ? ['-'] : [];
 
     if (inputs.length === 0) {
+      if (rawInputs && rawInputs.length > 0) {
+        process.stderr.write(
+          `Error: No files matched input pattern(s): ${rawInputs.join(', ')}\n`,
+        );
+        process.exit(EXIT_ERROR);
+        return;
+      }
       process.stderr.write('Error: Input file is required\n');
       program.help();
       process.exit(EXIT_USAGE);
+      return;
     }
 
     const opts = await buildOptions(flags);
-    const isBatch = inputs.length > 1;
+    const outputMap = await buildOutputMap(inputs, flags.output);
 
     const resolveOut = (inFile: string): string => {
-      if (inFile === '-') {
-        return flags.output ?? '-';
-      }
-      if (!flags.output) {
-        return defaultOutputFor(inFile);
-      }
-      if (isBatch) {
-        const base = path.basename(defaultOutputFor(inFile));
-        return path.join(flags.output, base);
-      }
-      return flags.output;
+      return outputMap.get(inFile) ?? defaultOutputFor(inFile);
     };
 
     const runAll = async () => {
@@ -305,23 +455,70 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         console.log(`[${binName}] Watching ${inputs.length} file(s) for changes...`);
       }
       const timers = new Map<string, ReturnType<typeof setTimeout>>();
+      const watchedDirs = new Map<string, Map<string, string>>();
+
       for (const inFile of inputs) {
-        fsWatch(inFile, () => {
-          const prev = timers.get(inFile);
-          if (prev) clearTimeout(prev);
-          timers.set(
-            inFile,
-            setTimeout(() => {
-              convertSingleFile(inFile, resolveOut(inFile), opts, !!flags.quiet, binName).catch(
-                (err) => {
-                  process.stderr.write(
-                    `[${binName}] Watch rebuild error: ${err instanceof Error ? err.message : String(err)}\n`,
-                  );
-                },
-              );
-            }, 150),
+        const resolved = path.resolve(inFile);
+        const dir = path.dirname(resolved);
+        const base = path.basename(resolved);
+        const baseKey = process.platform === 'win32' ? base.toLowerCase() : base;
+        let dirEntries = watchedDirs.get(dir);
+        if (!dirEntries) {
+          dirEntries = new Map<string, string>();
+          watchedDirs.set(dir, dirEntries);
+        }
+        dirEntries.set(baseKey, inFile);
+      }
+
+      const scheduleRebuild = (inFile: string) => {
+        const prev = timers.get(inFile);
+        if (prev) clearTimeout(prev);
+        timers.set(
+          inFile,
+          setTimeout(async () => {
+            try {
+              await fs.access(inFile);
+            } catch {
+              // Transient rename/unlink step during atomic save; next event will rebuild
+              return;
+            }
+            convertSingleFile(inFile, resolveOut(inFile), opts, !!flags.quiet, binName).catch(
+              (err) => {
+                process.stderr.write(
+                  `[${binName}] Watch rebuild error: ${err instanceof Error ? err.message : String(err)}\n`,
+                );
+              },
+            );
+          }, 150),
+        );
+      };
+
+      for (const [dir, fileMap] of watchedDirs) {
+        try {
+          const watcher = fsWatch(dir, (_eventType, filename) => {
+            if (!filename) {
+              for (const targetFile of fileMap.values()) {
+                scheduleRebuild(targetFile);
+              }
+              return;
+            }
+            const nameKey =
+              process.platform === 'win32' ? String(filename).toLowerCase() : String(filename);
+            const matchedInFile = fileMap.get(nameKey);
+            if (matchedInFile) {
+              scheduleRebuild(matchedInFile);
+            }
+          });
+          watcher.on('error', (err) => {
+            process.stderr.write(
+              `[${binName}] Watcher error on "${dir}": ${err instanceof Error ? err.message : String(err)}\n`,
+            );
+          });
+        } catch (err) {
+          process.stderr.write(
+            `[${binName}] Failed to watch directory "${dir}": ${err instanceof Error ? err.message : String(err)}\n`,
           );
-        });
+        }
       }
     }
   });

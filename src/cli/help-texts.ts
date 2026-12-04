@@ -49,6 +49,7 @@ SIZES & SPACING                DEFAULT    DESCRIPTION
   codeSize                     11         Code block font size (pt)
   spaceSize                    6          Paragraph spacing (pt)
   lineSpacing                  1.0        Line spacing multiplier (1.0 = single, 1.5 = 150%)
+  firstLineIndent              (unset)    First-line indent for body paragraphs (pt number or "0.5in", "1.25cm")
 
 MARGINS                        DEFAULT    DESCRIPTION
   margin                       (unset)    CSS shorthand: 1=all, 2=t/b+l/r, 3=t+l/r+b, 4=t r b l. Units: pt (number), "cm", "mm", "in"/"inch"
@@ -68,8 +69,10 @@ FONTS                          DEFAULT    DESCRIPTION
 
 BOOLEANS                       DEFAULT    DESCRIPTION
   linkUnderline                true       Whether hyperlinks are underlined
+  heading1PageBreakBefore      false      Start every Heading 1 on a new page
 
 ALIGNMENT                      DEFAULT    DESCRIPTION
+  bodyAlign                    (unset)    Body paragraph alignment ("left", "center", "right", or "justify")
   imageHorizontalAlign         left       Image horizontal alignment ("left", "center", or "right")
 
 IMAGE SIZING                   DEFAULT    DESCRIPTION
@@ -82,7 +85,8 @@ export const CONFIG_HELP = `
 PaperMD config file reference (JSON or YAML)
 ────────────────────────────────────────────
 
-Use -c <file.json|file.yaml> to load a configuration file.
+Use -c <file.json|file.yaml> to load a configuration file (or place .papermd.json,
+.papermd.yaml, or .papermd.yml in the current directory for automatic discovery).
 All fields are optional — omit any to use its default.
 
 FIELD                          TYPE       DEFAULT     DESCRIPTION
@@ -95,10 +99,12 @@ FIELD                          TYPE       DEFAULT     DESCRIPTION
   math.engine                  string     "katex"     "katex" (native Word OMML) or "builtin" (Unicode)
   math.libreOfficeCompat       boolean    false       Use LibreOffice-compatible OMML constructs
   math.katexOptions            object     {}          Options passed directly to KaTeX
+  diagrams                     boolean    true        Render fenced diagrams (Graphviz DOT, SVG; Mermaid in browser)
   codeHighlight                boolean    true        Syntax highlight fenced code blocks (or { enabled, lineNumbers, wrapLines })
   toc                          boolean    false       Insert native Word Table of Contents field (or { title, maxDepth, updateOnOpen })
   page.size                    string     "A4"        "A4", "Letter", "Legal", "A5", or "Custom"
   page.orientation             string     "portrait"  "portrait" or "landscape"
+  page.coverPage               boolean    false       Render frontmatter title/subtitle/author/date on a standalone cover page
   page.differentFirstPage      boolean    false       Use distinct first-page header/footer
   page.header                  object     (unset)     { left, center, right, firstPage, showPageNumbers }
   page.footer                  object     (unset)     { left, center, right, firstPage, pageNumbers: true|"x-of-y"|"x" }

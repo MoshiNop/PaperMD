@@ -2,6 +2,7 @@ import {
   AlignmentType,
   Bookmark,
   BorderStyle,
+  BuilderElement,
   CheckBox,
   Document,
   ExternalHyperlink,
@@ -20,20 +21,30 @@ import {
   PageOrientation,
   Paragraph,
   type ParagraphChild,
+  Run,
   ShadingType,
   Table,
   TableCell,
   TableOfContents,
   TableRow,
+  TabStopType,
   TextRun,
   UnderlineType,
   VerticalAlign,
   WidthType,
+  XmlAttributeComponent,
+  XmlComponent,
 } from 'docx';
 import { buildCodeRuns } from './highlight';
-import { parseImageTitleSize, scaleImageToFit } from './images';
+import { createFallbackPngBytes, parseImageTitleSize, scaleImageToFit } from './images';
 import { renderMathToDocx } from './math';
-import { getScriptProfile, isRtlText } from './scripts';
+import {
+  buildFontObject,
+  getScriptProfile,
+  hasRtlCharacters,
+  sanitizeXmlText,
+  type ScriptProfile,
+} from './scripts';
 import { classes, createDocumentStyle, createNumberingConfig } from './styles';
 import {
   getUsablePageDimensions,
@@ -47,8 +58,10 @@ import type {
   IMarkdownTheme,
   IrBlock,
   IrDocument,
+  IrFrontmatter,
   IrImageInline,
   IrInline,
+  IrTableCell,
   MarkdownDocxOptions,
   MarkdownImageItem,
   PageSetupOptions,
@@ -114,8 +127,12 @@ interface BlockEmitState {
   listLevel?: number;
   listType?: 'number' | 'bullet';
   listInstance?: number;
+  listNumberingRef?: string;
+  forceNewListInstance?: boolean;
   task?: boolean;
   checked?: boolean;
+  indentLeft?: number;
+  keepNext?: boolean;
   blockquote?: boolean;
   styleOverride?: string;
   footnote?: boolean;
@@ -124,6 +141,8 @@ interface BlockEmitState {
 export interface InternalEmitContext extends EmitterContextLike {
   ir: IrDocument;
   page?: PageSetupOptions;
+  scriptProfile: ScriptProfile;
+  codeFont: NonNullable<ReturnType<typeof buildFontObject>> | string;
   imageStore: Map<string, MarkdownImageItem | null>;
   diagramStore: Map<string, MarkdownImageItem | null>;
   listCounter: number;
@@ -140,12 +159,62 @@ export interface InternalEmitContext extends EmitterContextLike {
   docRtl: boolean;
 }
 
+class FieldCharRun extends Run {
+  public constructor(fieldCharType: 'begin' | 'separate' | 'end') {
+    super({});
+    this.root.push(
+      new BuilderElement({
+        name: 'w:fldChar',
+        attributes: {
+          type: { key: 'w:fldCharType', value: fieldCharType },
+        },
+      }),
+    );
+  }
+}
+
+class InstrTextAttributes extends XmlAttributeComponent<{ readonly space: string }> {
+  protected readonly xmlKeys = { space: 'xml:space' };
+}
+
+class InstrTextElement extends XmlComponent {
+  public constructor(instruction: string) {
+    super('w:instrText');
+    this.root.push(new InstrTextAttributes({ space: 'preserve' }));
+    this.root.push(instruction);
+  }
+}
+
+class FieldInstructionRun extends Run {
+  public constructor(instruction: string) {
+    super({});
+    this.root.push(new InstrTextElement(instruction));
+  }
+}
+
+function buildSeqFieldRuns(identifier: 'Table' | 'Figure', value: number): ParagraphChild[] {
+  return [
+    new FieldCharRun('begin'),
+    new FieldInstructionRun(`SEQ ${identifier} \\* ARABIC`),
+    new FieldCharRun('separate'),
+    new TextRun({ text: String(value) }),
+    new FieldCharRun('end'),
+  ];
+}
+
 function renderCheckbox(checked: boolean): CheckBox {
   return new CheckBox({
     checked,
     checkedState: { value: '2611', font: 'MS Gothic' },
     uncheckedState: { value: '2610', font: 'MS Gothic' },
   });
+}
+
+function normalizeSvgData(data: Uint8Array | ArrayBuffer | string): Uint8Array | ArrayBuffer | string {
+  if (typeof data === 'string' && data.trimStart().startsWith('<')) {
+    return new TextEncoder().encode(data);
+  }
+  return data;
 }
 
 function renderImageInline(
@@ -157,17 +226,19 @@ function renderImageInline(
   const resolved = ctx.imageStore.get(img.href);
   if (!resolved || !resolved.type) {
     return new TextRun({
-      text: `[!${img.alt || 'image'}](${img.href})`,
+      text: sanitizeXmlText(`[!${img.alt || 'image'}](${img.href})`),
       color: ctx.theme.link,
     });
   }
 
-  const { width, height, title, isExplicitSize } = parseImageTitleSize(
-    { title: img.title },
-    resolved,
-  );
-  const imageDefaultSize = ctx.theme.imageDefaultSize ?? 'actual';
   const { maxWidthPx, maxHeightPx } = getUsablePageDimensions(ctx.theme, ctx.page);
+  const { width, height, title, isExplicitSize } = parseImageTitleSize(
+    { title: img.title, width: img.width, height: img.height },
+    resolved,
+    maxWidthPx,
+    maxHeightPx,
+  );
+  const imageDefaultSize = ctx.theme.imageDefaultSize ?? 'auto';
   const finalSize = scaleImageToFit(
     width,
     height,
@@ -177,18 +248,34 @@ function renderImageInline(
     maxHeightPx,
   );
 
+  const altText = {
+    title: sanitizeXmlText(title || img.alt || 'Image'),
+    description: sanitizeXmlText(img.alt || title || 'Embedded image'),
+    name: sanitizeXmlText(img.alt || 'Image'),
+  };
+  const transformation = {
+    width: Math.max(1, finalSize.width),
+    height: Math.max(1, finalSize.height),
+  };
+
+  if (resolved.type === 'svg') {
+    return new ImageRun({
+      type: 'svg',
+      data: normalizeSvgData(resolved.data),
+      fallback: {
+        type: 'png',
+        data: resolved.fallbackPng ?? createFallbackPngBytes(),
+      },
+      transformation,
+      altText,
+    });
+  }
+
   return new ImageRun({
     type: resolved.type,
     data: resolved.data,
-    transformation: {
-      width: Math.max(1, finalSize.width),
-      height: Math.max(1, finalSize.height),
-    },
-    altText: {
-      title: title || img.alt || 'Image',
-      description: img.alt || title || 'Embedded image',
-      name: img.alt || 'Image',
-    },
+    transformation,
+    altText,
   });
 }
 
@@ -219,7 +306,8 @@ function emitInlines(
 
     switch (node.type) {
       case 'text': {
-        const lines = node.value.split('\n');
+        const cleanVal = sanitizeXmlText(node.value);
+        const lines = cleanVal.split('\n');
         lines.forEach((line, idx) => {
           out.push(
             new TextRun({
@@ -233,7 +321,7 @@ function emitInlines(
               subScript: fmt.subScript,
               superScript: fmt.superScript,
               color: fmt.color,
-              rightToLeft: fmt.rtl || isRtlText(line) || undefined,
+              rightToLeft: fmt.rtl || hasRtlCharacters(line) || undefined,
               break: idx > 0 ? 1 : undefined,
             }),
           );
@@ -266,8 +354,8 @@ function emitInlines(
           ...emitInlines(node.children, ctx, {
             ...fmt,
             strike: true,
-            style: classes.Del,
-            color: ctx.theme.del,
+            style: fmt.style ?? classes.Del,
+            color: fmt.color ?? ctx.theme.del,
           }),
         );
         break;
@@ -288,30 +376,47 @@ function emitInlines(
         out.push(...emitInlines(node.children, ctx, { ...fmt, superScript: true }));
         break;
 
-      case 'kbd':
+      case 'kbd': {
+        const cleanKbd = sanitizeXmlText(node.value);
         out.push(
           new TextRun({
-            text: ` ${node.value} `,
-            font: ctx.theme.codeFont || 'Courier New',
+            text: ` ${cleanKbd} `,
+            font: ctx.codeFont,
             size: Math.max(16, ((ctx.theme.bodySize ?? 12) - 1) * 2),
             bold: true,
-            shading: { fill: 'E2E8F0', type: ShadingType.CLEAR },
+            italics: fmt.italics,
+            strike: fmt.strike,
+            underline: fmt.underline ? { type: UnderlineType.SINGLE } : undefined,
+            subScript: fmt.subScript,
+            superScript: fmt.superScript,
+            color: fmt.color,
+            rightToLeft: fmt.rtl || hasRtlCharacters(cleanKbd) || undefined,
+            shading: { fill: fmt.highlight ? 'FEF08A' : 'E2E8F0', type: ShadingType.CLEAR },
           }),
         );
         break;
+      }
 
-      case 'codespan':
+      case 'codespan': {
+        const cleanCode = sanitizeXmlText(node.value);
         out.push(
           new TextRun({
-            text: node.value,
-            style: classes.Codespan,
-            font: ctx.theme.codeFont || 'Courier New',
-            color: ctx.theme.codespan,
+            text: cleanCode,
+            style: fmt.style ?? classes.Codespan,
+            font: ctx.codeFont,
+            color: fmt.color ?? ctx.theme.codespan,
             bold: fmt.bold,
             italics: fmt.italics,
+            strike: fmt.strike,
+            underline: fmt.underline ? { type: UnderlineType.SINGLE } : undefined,
+            subScript: fmt.subScript,
+            superScript: fmt.superScript,
+            rightToLeft: fmt.rtl || hasRtlCharacters(cleanCode) || undefined,
+            shading: fmt.highlight ? { fill: 'FEF08A', type: ShadingType.CLEAR } : undefined,
           }),
         );
         break;
+      }
 
       case 'br':
         out.push(new TextRun({ text: '', break: 1 }));
@@ -325,10 +430,15 @@ function emitInlines(
           underline: ctx.theme.linkUnderline,
         });
         if (node.isInternal && node.href.startsWith('#')) {
-          const anchor = node.href.slice(1);
+          let anchor = node.href.slice(1);
+          try {
+            anchor = decodeURIComponent(anchor);
+          } catch {
+            // Keep raw anchor if percent-encoding is malformed
+          }
           out.push(
             new InternalHyperlink({
-              anchor,
+              anchor: sanitizeXmlText(anchor),
               children: linkChildren,
             }),
           );
@@ -374,18 +484,21 @@ function emitInlines(
         out.push(renderMathToDocx(node.value, false, ctx.options.math, ctx.warn));
         break;
 
-      case 'htmlInline':
+      case 'htmlInline': {
         if (!ctx.options.ignoreHtml) {
+          const cleanHtml = sanitizeXmlText(node.value);
           out.push(
             new TextRun({
-              text: node.value,
+              text: cleanHtml,
               style: classes.Tag,
-              font: ctx.theme.codeFont || 'Courier New',
+              font: ctx.codeFont,
               color: ctx.theme.tag,
+              rightToLeft: fmt.rtl || hasRtlCharacters(cleanHtml) || undefined,
             }),
           );
         }
         break;
+      }
 
       default:
         break;
@@ -409,40 +522,145 @@ function estimateInlineWidth(inlines: IrInline[]): number {
   return len;
 }
 
+function measureInlineTextLength(inlines: IrInline[]): number {
+  let len = 0;
+  for (const n of inlines) {
+    if (
+      n.type === 'text' ||
+      n.type === 'codespan' ||
+      n.type === 'kbd' ||
+      n.type === 'mathInline' ||
+      n.type === 'htmlInline'
+    ) {
+      len += n.value.length;
+    } else if ('children' in n && Array.isArray(n.children)) {
+      len += measureInlineTextLength(n.children);
+    }
+  }
+  return len;
+}
+
+function sumColSpan(cells: IrTableCell[]): number {
+  let total = 0;
+  for (const cell of cells) {
+    total += Math.max(1, cell.colSpan ?? 1);
+  }
+  return total;
+}
+
 function computeTableColumnWidths(
-  header: { children: IrInline[] }[],
-  rows: { children: IrInline[] }[][],
+  header: IrTableCell[],
+  rows: IrTableCell[][],
+  colCount: number,
   usableWidthTwips: number,
 ): number[] {
-  const colCount = Math.max(1, header.length);
   const weights = new Array<number>(colCount).fill(6);
 
-  header.forEach((cell, i) => {
-    weights[i] = Math.max(weights[i], Math.min(48, estimateInlineWidth(cell.children) + 4));
-  });
-  for (const row of rows) {
-    row.forEach((cell, i) => {
-      if (i < colCount) {
-        weights[i] = Math.max(weights[i], Math.min(48, estimateInlineWidth(cell.children) + 3));
+  const applyRowWeights = (cells: IrTableCell[], pad: number) => {
+    let colIdx = 0;
+    for (const cell of cells) {
+      if (colIdx >= colCount) break;
+      const span = Math.max(1, Math.min(colCount - colIdx, cell.colSpan ?? 1));
+      const perColWeight = Math.min(48, Math.ceil((estimateInlineWidth(cell.children) + pad) / span));
+      for (let s = 0; s < span; s++) {
+        weights[colIdx + s] = Math.max(weights[colIdx + s], perColWeight);
       }
-    });
+      colIdx += span;
+    }
+  };
+
+  if (header.length > 0) {
+    applyRowWeights(header, 4);
+  }
+  for (const row of rows) {
+    applyRowWeights(row, 3);
   }
 
   const totalWeight = weights.reduce((a, b) => a + b, 0) || colCount;
-  const minCol = Math.floor(usableWidthTwips / (colCount * 2.5));
+  const minCol = Math.max(1, Math.floor(usableWidthTwips / (colCount * 2.5)));
   const rawWidths = weights.map((w) =>
     Math.max(minCol, Math.round((w / totalWeight) * usableWidthTwips)),
   );
   const sum = rawWidths.reduce((a, b) => a + b, 0);
   if (sum !== usableWidthTwips && rawWidths.length > 0) {
-    rawWidths[rawWidths.length - 1] += usableWidthTwips - sum;
+    rawWidths[rawWidths.length - 1] = Math.max(1, rawWidths[rawWidths.length - 1] + (usableWidthTwips - sum));
   }
   return rawWidths;
+}
+
+/**
+ * Constrained Hamilton / largest-remainder allocation so `colPcts` ALWAYS sums to exact `100`
+ * and every column has at least `minPct = Math.max(1, Math.min(8, Math.floor(100 / colCount)))`.
+ */
+function computeColumnPercentages(colWidths: number[]): number[] {
+  const colCount = colWidths.length;
+  if (colCount === 0) return [];
+  if (colCount === 1) return [100];
+
+  const minPct = colCount > 100 ? 0 : Math.max(1, Math.min(8, Math.floor(100 / colCount)));
+  const quotas = new Array<number>(colCount).fill(0);
+  const fixed = new Array<boolean>(colCount).fill(false);
+
+  let remainingBudget = 100;
+  let unfixedIndices = colWidths.map((_, i) => i);
+
+  while (unfixedIndices.length > 0) {
+    const unfixedTotalWidth =
+      unfixedIndices.reduce((acc, i) => acc + Math.max(1, colWidths[i]), 0) ||
+      unfixedIndices.length;
+
+    let clampedAny = false;
+    for (const i of unfixedIndices) {
+      const share = (Math.max(1, colWidths[i]) / unfixedTotalWidth) * remainingBudget;
+      if (share < minPct) {
+        quotas[i] = minPct;
+        fixed[i] = true;
+        remainingBudget -= minPct;
+        clampedAny = true;
+      } else {
+        quotas[i] = share;
+      }
+    }
+
+    if (!clampedAny) break;
+    unfixedIndices = unfixedIndices.filter((i) => !fixed[i]);
+  }
+
+  const floors = quotas.map((q) => Math.max(minPct, Math.floor(q + 1e-9)));
+  let remainder = 100 - floors.reduce((a, b) => a + b, 0);
+
+  if (remainder > 0) {
+    const order = quotas
+      .map((q, i) => ({ i, frac: q - floors[i] }))
+      .sort((a, b) => b.frac - a.frac || a.i - b.i);
+    for (let k = 0; k < remainder && k < order.length; k++) {
+      floors[order[k].i] += 1;
+    }
+  } else if (remainder < 0) {
+    // Defensive guard against floating-point drift
+    const order = quotas
+      .map((_, i) => i)
+      .filter((i) => floors[i] > minPct)
+      .sort((a, b) => floors[b] - floors[a] || b - a);
+    let idx = 0;
+    while (remainder < 0 && order.length > 0) {
+      const col = order[idx % order.length];
+      if (floors[col] > minPct) {
+        floors[col] -= 1;
+        remainder += 1;
+      }
+      idx += 1;
+      if (idx > colCount * 4) break;
+    }
+  }
+
+  return floors;
 }
 
 function emitTable(
   block: Extract<IrBlock, { type: 'table' }>,
   ctx: InternalEmitContext,
+  indentLeft?: number,
 ): FileChild[] {
   const out: FileChild[] = [];
   const { usableWidthTwips } = getUsablePageDimensions(
@@ -450,7 +668,20 @@ function emitTable(
     block.landscape ? { ...ctx.page, orientation: 'landscape' } : ctx.page,
   );
 
-  const colWidths = computeTableColumnWidths(block.header, block.rows, usableWidthTwips);
+  const hasHeader = block.hasHeader !== false && block.header.length > 0;
+  const colCount = Math.max(
+    1,
+    hasHeader ? sumColSpan(block.header) : 0,
+    ...block.rows.map(sumColSpan),
+  );
+  const colWidths = computeTableColumnWidths(
+    hasHeader ? block.header : [],
+    block.rows,
+    colCount,
+    usableWidthTwips,
+  );
+  const colPcts = computeColumnPercentages(colWidths);
+
   const borderSpec = {
     style: BorderStyle.SINGLE,
     size: 4,
@@ -458,28 +689,166 @@ function emitTable(
   };
 
   if (block.tableNumber != null || block.caption) {
-    const label = block.tableNumber != null
-      ? `Table ${block.tableNumber}${block.caption ? `: ${block.caption}` : ''}`
-      : block.caption!;
+    const captionChildren: ParagraphChild[] = [];
+    if (block.tableNumber != null) {
+      captionChildren.push(
+        new TextRun({ text: 'Table ' }),
+        ...buildSeqFieldRuns('Table', block.tableNumber),
+      );
+      if (block.caption) {
+        captionChildren.push(new TextRun({ text: `: ${sanitizeXmlText(block.caption)}` }));
+      }
+    } else if (block.caption) {
+      captionChildren.push(new TextRun({ text: sanitizeXmlText(block.caption) }));
+    }
+
     out.push(
       new Paragraph({
         style: classes.Caption,
         keepNext: true,
-        children: [new TextRun({ text: label })],
+        bidirectional: ctx.docRtl || undefined,
+        indent: indentLeft != null ? { left: indentLeft } : undefined,
+        children: captionChildren,
       }),
     );
   }
 
-  const totalColWidth = colWidths.reduce((a, b) => a + b, 0) || 1;
-  const colPcts = colWidths.map((w) => Math.max(8, Math.round((w / totalColWidth) * 100)));
-  const pctSum = colPcts.reduce((a, b) => a + b, 0);
-  if (pctSum !== 100 && colPcts.length > 0) {
-    colPcts[colPcts.length - 1] = Math.max(8, colPcts[colPcts.length - 1] + (100 - pctSum));
+  const activeRowSpans = new Array<number>(colCount).fill(0);
+
+  const buildRowCells = (
+    cells: IrTableCell[],
+    isHeaderRow: boolean,
+    bandedFill?: string,
+  ): TableCell[] => {
+    const outCells: TableCell[] = [];
+    let colCursor = 0;
+
+    const advanceCoveredCols = () => {
+      while (colCursor < colCount && activeRowSpans[colCursor] > 0) {
+        activeRowSpans[colCursor] -= 1;
+        colCursor += 1;
+      }
+    };
+
+    for (const cell of cells) {
+      advanceCoveredCols();
+      const startCol = Math.min(colCursor, colCount - 1);
+      const colSpan = Math.max(1, Math.min(colCount - startCol, cell.colSpan ?? 1));
+      const rowSpan = Math.max(1, cell.rowSpan ?? 1);
+
+      let widthPct = 0;
+      for (let s = 0; s < colSpan; s++) {
+        widthPct += colPcts[startCol + s] ?? colPcts[0] ?? 100;
+      }
+      if (widthPct <= 0) widthPct = colPcts[0] ?? 100;
+
+      if (rowSpan > 1) {
+        for (let s = 0; s < colSpan && startCol + s < colCount; s++) {
+          activeRowSpans[startCol + s] = rowSpan - 1;
+        }
+      }
+
+      const cellAlign = mapAlignment(cell.align ?? block.align[startCol]);
+      const fill = isHeaderRow ? ctx.theme.tableHeaderBackground : bandedFill;
+
+      outCells.push(
+        new TableCell({
+          width: { size: widthPct, type: WidthType.PERCENTAGE },
+          columnSpan: colSpan > 1 ? colSpan : undefined,
+          rowSpan: rowSpan > 1 ? rowSpan : undefined,
+          verticalAlign: VerticalAlign.CENTER,
+          shading: fill ? { fill, type: ShadingType.CLEAR } : undefined,
+          margins: isHeaderRow
+            ? { top: 80, bottom: 80, left: 100, right: 100 }
+            : { top: 70, bottom: 70, left: 100, right: 100 },
+          children: [
+            new Paragraph({
+              style: isHeaderRow ? classes.TableHeader : classes.TableCell,
+              alignment: cellAlign,
+              bidirectional: ctx.docRtl || undefined,
+              children: emitInlines(cell.children, ctx, isHeaderRow ? { bold: true } : {}),
+            }),
+          ],
+        }),
+      );
+
+      colCursor = startCol + colSpan;
+    }
+
+    // Consume remaining active rowSpans and pad genuinely missing trailing cells
+    while (colCursor < colCount) {
+      if (activeRowSpans[colCursor] > 0) {
+        activeRowSpans[colCursor] -= 1;
+        colCursor += 1;
+      } else {
+        const cellAlign = mapAlignment(block.align[colCursor]);
+        const fill = isHeaderRow ? ctx.theme.tableHeaderBackground : bandedFill;
+        outCells.push(
+          new TableCell({
+            width: { size: colPcts[colCursor] ?? colPcts[0] ?? 100, type: WidthType.PERCENTAGE },
+            verticalAlign: VerticalAlign.CENTER,
+            shading: fill ? { fill, type: ShadingType.CLEAR } : undefined,
+            margins: isHeaderRow
+              ? { top: 80, bottom: 80, left: 100, right: 100 }
+              : { top: 70, bottom: 70, left: 100, right: 100 },
+            children: [
+              new Paragraph({
+                style: isHeaderRow ? classes.TableHeader : classes.TableCell,
+                alignment: cellAlign,
+                bidirectional: ctx.docRtl || undefined,
+                children: [],
+              }),
+            ],
+          }),
+        );
+        colCursor += 1;
+      }
+    }
+
+    return outCells;
+  };
+
+  const tableRows: TableRow[] = [];
+  if (hasHeader) {
+    tableRows.push(
+      new TableRow({
+        tableHeader: true,
+        cantSplit: true,
+        children: buildRowCells(block.header, true),
+      }),
+    );
+  }
+
+  block.rows.forEach((row, rowIdx) => {
+    const bandedFill =
+      rowIdx % 2 === 1 && ctx.theme.tableBandedRowBackground
+        ? ctx.theme.tableBandedRowBackground
+        : undefined;
+    const totalRowChars = row.reduce(
+      (sum, cell) => sum + measureInlineTextLength(cell.children),
+      0,
+    );
+    tableRows.push(
+      new TableRow({
+        cantSplit: totalRowChars < 400 ? true : undefined,
+        children: buildRowCells(row, false, bandedFill),
+      }),
+    );
+  });
+
+  if (tableRows.length === 0) {
+    tableRows.push(
+      new TableRow({
+        children: buildRowCells([], false),
+      }),
+    );
   }
 
   const table = new Table({
     style: classes.Table,
     width: { size: 100, type: WidthType.PERCENTAGE },
+    visuallyRightToLeft: ctx.docRtl || undefined,
+    indent: indentLeft != null ? { size: indentLeft, type: WidthType.DXA } : undefined,
     borders: {
       top: borderSpec,
       bottom: borderSpec,
@@ -488,56 +857,7 @@ function emitTable(
       insideHorizontal: borderSpec,
       insideVertical: borderSpec,
     },
-    rows: [
-      new TableRow({
-        tableHeader: true,
-        cantSplit: true,
-        children: block.header.map((cell, ci) => {
-          const cellAlign = mapAlignment(cell.align ?? block.align[ci]);
-          return new TableCell({
-            width: { size: colPcts[ci] ?? colPcts[0], type: WidthType.PERCENTAGE },
-            verticalAlign: VerticalAlign.CENTER,
-            shading: { fill: ctx.theme.tableHeaderBackground, type: ShadingType.CLEAR },
-            margins: { top: 80, bottom: 80, left: 100, right: 100 },
-            children: [
-              new Paragraph({
-                style: classes.TableHeader,
-                alignment: cellAlign,
-                bidirectional: ctx.docRtl || undefined,
-                children: emitInlines(cell.children, ctx, { bold: true }),
-              }),
-            ],
-          });
-        }),
-      }),
-      ...block.rows.map((row, rowIdx) => {
-        const bandedFill =
-          rowIdx % 2 === 1 && ctx.theme.tableBandedRowBackground
-            ? ctx.theme.tableBandedRowBackground
-            : undefined;
-        return new TableRow({
-          cantSplit: true,
-          children: block.header.map((_, ci) => {
-            const cell = row[ci] ?? { children: [], align: block.align[ci] ?? null };
-            const cellAlign = mapAlignment(cell.align ?? block.align[ci]);
-            return new TableCell({
-              width: { size: colPcts[ci] ?? colPcts[0], type: WidthType.PERCENTAGE },
-              verticalAlign: VerticalAlign.CENTER,
-              shading: bandedFill ? { fill: bandedFill, type: ShadingType.CLEAR } : undefined,
-              margins: { top: 70, bottom: 70, left: 100, right: 100 },
-              children: [
-                new Paragraph({
-                  style: classes.TableCell,
-                  alignment: cellAlign,
-                  bidirectional: ctx.docRtl || undefined,
-                  children: emitInlines(cell.children, ctx, {}),
-                }),
-              ],
-            });
-          }),
-        });
-      }),
-    ],
+    rows: tableRows,
   });
 
   out.push(table);
@@ -547,23 +867,43 @@ function emitTable(
 function emitAlert(
   block: Extract<IrBlock, { type: 'alert' }>,
   ctx: InternalEmitContext,
+  indentLeft?: number,
 ): FileChild {
   const palette = ALERT_COLORS[block.alertType] ?? ALERT_COLORS.NOTE;
   const innerParagraphs = emitBlocks(block.children, ctx, {});
+  const cleanTitle = sanitizeXmlText(block.title);
 
   const titleParagraph = new Paragraph({
     spacing: { before: 40, after: 80 },
+    bidirectional: ctx.docRtl || undefined,
     children: [
       new TextRun({
-        text: block.title,
+        text: cleanTitle,
         bold: true,
         color: palette.title,
+        rightToLeft: ctx.docRtl || hasRtlCharacters(cleanTitle) || undefined,
       }),
     ],
   });
 
+  const cellChildren: Array<Paragraph | Table> = [
+    titleParagraph,
+    ...innerParagraphs.filter(
+      (c): c is Paragraph | Table => c instanceof Paragraph || c instanceof Table,
+    ),
+  ];
+
+  // EC-376 CT_Tc rule: the final block-level child of <w:tc> MUST be <w:p>
+  if (cellChildren.length === 0 || cellChildren[cellChildren.length - 1] instanceof Table) {
+    cellChildren.push(new Paragraph({ spacing: { before: 0, after: 0 }, children: [] }));
+  }
+
+  const hasInnerTable = cellChildren.some((c) => c instanceof Table);
+
   return new Table({
     width: { size: 100, type: WidthType.PERCENTAGE },
+    visuallyRightToLeft: ctx.docRtl || undefined,
+    indent: indentLeft != null ? { size: indentLeft, type: WidthType.DXA } : undefined,
     borders: {
       top: { style: BorderStyle.SINGLE, size: 4, color: palette.border },
       bottom: { style: BorderStyle.SINGLE, size: 4, color: palette.border },
@@ -574,17 +914,12 @@ function emitAlert(
     },
     rows: [
       new TableRow({
-        cantSplit: true,
+        cantSplit: !hasInnerTable && cellChildren.length <= 6 ? true : undefined,
         children: [
           new TableCell({
             shading: { fill: palette.fill, type: ShadingType.CLEAR },
             margins: { top: 120, bottom: 120, left: 180, right: 160 },
-            children: [
-              titleParagraph,
-              ...innerParagraphs.filter(
-                (c): c is Paragraph | Table => c instanceof Paragraph || c instanceof Table,
-              ),
-            ],
+            children: cellChildren,
           }),
         ],
       }),
@@ -598,6 +933,18 @@ function emitBlocks(
   state: BlockEmitState = {},
 ): FileChild[] {
   const out: FileChild[] = [];
+  let lastWasCodeBox = false;
+
+  const pushSeparatorBeforeAdjacentCodeBox = () => {
+    if (lastWasCodeBox) {
+      out.push(
+        new Paragraph({
+          spacing: { before: 40, after: 40, line: 20 },
+          children: [],
+        }),
+      );
+    }
+  };
 
   for (const block of blocks) {
     // Check custom block renderer first
@@ -608,10 +955,12 @@ function emitBlocks(
       const rendered = customFn(block, ctx);
       if (rendered === false) continue;
       if (Array.isArray(rendered)) {
+        if (rendered.length > 0) lastWasCodeBox = false;
         out.push(...rendered);
         continue;
       }
       if (rendered) {
+        lastWasCodeBox = false;
         out.push(rendered);
         continue;
       }
@@ -621,6 +970,7 @@ function emitBlocks(
       case 'space':
         if (!ctx.theme.collapseEmptyLines) {
           out.push(new Paragraph({ text: '', style: classes.Space }));
+          lastWasCodeBox = false;
         }
         break;
 
@@ -633,14 +983,16 @@ function emitBlocks(
             heading: HEADING_LEVELS[block.depth] ?? HeadingLevel.HEADING_6,
             style: HEADING_CLASSES[block.depth] ?? classes.Heading6,
             bidirectional: block.dir === 'rtl' || ctx.docRtl || undefined,
+            indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
             children: [
               new Bookmark({
-                id: block.slug,
+                id: sanitizeXmlText(block.slug),
                 children: inlineChildren,
               }),
             ],
           }),
         );
+        lastWasCodeBox = false;
         break;
       }
 
@@ -652,6 +1004,7 @@ function emitBlocks(
         }
 
         const isList = state.listLevel != null;
+        const clampedLevel = isList ? Math.min(state.listLevel!, 8) : 0;
         const rtl = block.dir === 'rtl' || ctx.docRtl;
         const children = emitInlines(block.children, ctx, { rtl });
 
@@ -663,39 +1016,54 @@ function emitBlocks(
           style: state.styleOverride ?? (isList ? classes.ListItem : classes.Paragraph),
           alignment,
           bidirectional: rtl || undefined,
-          bullet:
-            isList && state.listType === 'bullet' && !state.task
-              ? { level: Math.min(state.listLevel!, 8) }
-              : undefined,
+          keepNext: state.keepNext || undefined,
+          indent:
+            isList && state.task
+              ? { left: 720 * (clampedLevel + 1), hanging: 360 }
+              : !isList && state.indentLeft != null
+                ? { left: state.indentLeft }
+                : undefined,
           numbering:
-            isList && state.listType === 'number'
-              ? {
-                  level: Math.min(state.listLevel!, 8),
-                  reference: 'numbering-points',
-                  instance: state.listInstance,
-                }
+            isList && !state.task
+              ? state.listType === 'bullet'
+                ? {
+                    reference: 'bullet-points',
+                    level: clampedLevel,
+                  }
+                : state.listType === 'number'
+                  ? {
+                      reference: state.listNumberingRef ?? 'numbering-points',
+                      level: clampedLevel,
+                      instance: state.listInstance,
+                    }
+                  : undefined
               : undefined,
           children,
         };
 
         out.push(new Paragraph(paraOpts));
+        lastWasCodeBox = false;
         break;
       }
 
       case 'code': {
+        pushSeparatorBeforeAdjacentCodeBox();
         const runs = buildCodeRuns(
           block.value,
           block.lang,
           ctx.theme,
           ctx.options.codeHighlight,
           block.lineNumbers,
+          ctx.scriptProfile,
         );
         out.push(
           new Paragraph({
             style: classes.Code,
+            indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
             children: runs,
           }),
         );
+        lastWasCodeBox = true;
         break;
       }
 
@@ -711,42 +1079,62 @@ function emitBlocks(
             maxWidthPx,
             Math.round(maxHeightPx * 0.85),
           );
+          const transformation = {
+            width: Math.max(1, finalSize.width),
+            height: Math.max(1, finalSize.height),
+          };
+          const altText = {
+            title: sanitizeXmlText(`${block.format} diagram`),
+            description: sanitizeXmlText(`Rendered ${block.format} diagram`),
+            name: sanitizeXmlText(block.id),
+          };
+          const diagramImageRun =
+            rendered.type === 'svg'
+              ? new ImageRun({
+                  type: 'svg',
+                  data: normalizeSvgData(rendered.data),
+                  fallback: {
+                    type: 'png',
+                    data: rendered.fallbackPng ?? createFallbackPngBytes(),
+                  },
+                  transformation,
+                  altText,
+                })
+              : new ImageRun({
+                  type: rendered.type,
+                  data: rendered.data,
+                  transformation,
+                  altText,
+                });
+
           out.push(
             new Paragraph({
               alignment: mapAlignment(ctx.theme.imageHorizontalAlign) ?? AlignmentType.CENTER,
               spacing: { before: 120, after: 160 },
-              children: [
-                new ImageRun({
-                  type: rendered.type,
-                  data: rendered.data,
-                  transformation: {
-                    width: Math.max(1, finalSize.width),
-                    height: Math.max(1, finalSize.height),
-                  },
-                  altText: {
-                    title: `${block.format} diagram`,
-                    description: `Rendered ${block.format} diagram`,
-                    name: block.id,
-                  },
-                }),
-              ],
+              indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
+              children: [diagramImageRun],
             }),
           );
+          lastWasCodeBox = false;
         } else {
           // Graceful fallback: preserve diagram source in a styled monospaced code block
+          pushSeparatorBeforeAdjacentCodeBox();
           const runs = buildCodeRuns(
             block.value,
             block.format === 'graphviz' ? 'dot' : block.format,
             ctx.theme,
             ctx.options.codeHighlight,
             false,
+            ctx.scriptProfile,
           );
           out.push(
             new Paragraph({
               style: classes.Code,
+              indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
               children: runs,
             }),
           );
+          lastWasCodeBox = true;
         }
         break;
       }
@@ -757,71 +1145,177 @@ function emitBlocks(
           new Paragraph({
             style: classes.Paragraph,
             alignment: AlignmentType.CENTER,
+            indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
             children: [mathNode],
           }),
         );
+        lastWasCodeBox = false;
         break;
       }
 
       case 'blockquote': {
-        out.push(
-          ...emitBlocks(block.children, ctx, {
+        const isSimpleQuote =
+          !state.blockquote &&
+          block.children.length > 0 &&
+          block.children.every((c) => c.type === 'paragraph' || c.type === 'space');
+
+        if (isSimpleQuote) {
+          const emitted = emitBlocks(block.children, ctx, {
             blockquote: true,
             styleOverride: classes.Blockquote,
-          }),
-        );
+            indentLeft: state.indentLeft != null ? state.indentLeft + 360 : undefined,
+          });
+          out.push(...emitted);
+        } else {
+          const innerChildren = emitBlocks(block.children, ctx, {
+            blockquote: true,
+          }).filter((c): c is Paragraph | Table => c instanceof Paragraph || c instanceof Table);
+
+          // EC-376 CT_Tc rule: ensure trailing child of TableCell is a Paragraph
+          if (innerChildren.length === 0 || innerChildren[innerChildren.length - 1] instanceof Table) {
+            innerChildren.push(new Paragraph({ spacing: { before: 0, after: 0 }, children: [] }));
+          }
+
+          const noneBorder = { style: BorderStyle.NONE, size: 0, color: 'auto' };
+          const quoteBorder = {
+            style: BorderStyle.SINGLE,
+            size: 20,
+            color: ctx.theme.blockquote,
+          };
+
+          out.push(
+            new Table({
+              width: { size: 100, type: WidthType.PERCENTAGE },
+              visuallyRightToLeft: block.dir === 'rtl' || ctx.docRtl || undefined,
+              indent:
+                state.indentLeft != null
+                  ? { size: state.indentLeft, type: WidthType.DXA }
+                  : undefined,
+              borders: {
+                top: noneBorder,
+                bottom: noneBorder,
+                left: quoteBorder,
+                right: noneBorder,
+                insideHorizontal: noneBorder,
+                insideVertical: noneBorder,
+              },
+              rows: [
+                new TableRow({
+                  children: [
+                    new TableCell({
+                      shading: ctx.theme.blockquoteBackground
+                        ? { fill: ctx.theme.blockquoteBackground, type: ShadingType.CLEAR }
+                        : undefined,
+                      margins: { top: 100, bottom: 100, left: 200, right: 120 },
+                      children: innerChildren,
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          );
+        }
+        lastWasCodeBox = false;
         break;
       }
 
       case 'alert': {
-        out.push(emitAlert(block, ctx));
+        out.push(emitAlert(block, ctx, state.indentLeft));
+        lastWasCodeBox = false;
         break;
       }
 
       case 'list': {
         const level = state.listLevel != null ? state.listLevel + 1 : 0;
+        const clampedLevel = Math.min(level, 8);
+        const continuationIndent = 720 * (clampedLevel + 1);
+
+        let numberingRef = 'numbering-points';
         let instance: number | undefined;
         if (block.ordered) {
-          if (state.listInstance != null) {
+          numberingRef =
+            level === 0 && block.start > 1
+              ? `numbering-start-${Math.floor(block.start)}`
+              : 'numbering-points';
+
+          const shouldShareParentInstance =
+            level > 0 &&
+            numberingRef === 'numbering-points' &&
+            block.start <= 1 &&
+            state.listType === 'number' &&
+            state.listNumberingRef === 'numbering-points' &&
+            state.listInstance != null &&
+            !state.forceNewListInstance;
+
+          if (shouldShareParentInstance) {
             instance = state.listInstance;
           } else {
             ctx.listCounter += 1;
             instance = ctx.listCounter;
           }
         }
+
         for (const item of block.items) {
           const isTask = typeof item.checked === 'boolean';
-          let firstParaConsumed = false;
-          for (const child of item.children) {
-            if (!firstParaConsumed && child.type === 'paragraph') {
-              firstParaConsumed = true;
+          const markerState: BlockEmitState = {
+            listLevel: level,
+            listType: block.ordered ? 'number' : 'bullet',
+            listInstance: instance,
+            listNumberingRef: numberingRef,
+            task: isTask,
+            checked: !!item.checked,
+            styleOverride: classes.ListItem,
+          };
+
+          let startIdx = 0;
+          if (item.children.length === 0 || item.children[0].type !== 'paragraph') {
+            // Prepend an empty list-marker paragraph so the bullet/number/checkbox is never lost
+            out.push(
+              ...emitBlocks([{ type: 'paragraph', children: [] }], ctx, {
+                ...markerState,
+                keepNext: item.children.length > 0,
+              }),
+            );
+          } else {
+            out.push(...emitBlocks([item.children[0]], ctx, markerState));
+            startIdx = 1;
+          }
+
+          let seenOrderedSublist = false;
+          for (let i = startIdx; i < item.children.length; i++) {
+            const child = item.children[i];
+            if (child.type === 'list') {
+              const isSecondOrderedSublist = child.ordered && seenOrderedSublist;
+              if (child.ordered) {
+                seenOrderedSublist = true;
+              }
               out.push(
                 ...emitBlocks([child], ctx, {
                   listLevel: level,
-                  listType: block.ordered ? 'number' : 'bullet',
-                  listInstance: instance,
-                  task: isTask,
-                  checked: !!item.checked,
-                  styleOverride: classes.ListItem,
-                }),
-              );
-            } else if (child.type === 'list') {
-              out.push(
-                ...emitBlocks([child], ctx, {
-                  listLevel: level,
-                  listInstance: instance,
+                  listType: isTask ? 'bullet' : block.ordered ? 'number' : 'bullet',
+                  listInstance: isTask ? undefined : instance,
+                  listNumberingRef: isTask ? undefined : numberingRef,
+                  forceNewListInstance: isSecondOrderedSublist,
                 }),
               );
             } else {
-              out.push(...emitBlocks([child], ctx, {}));
+              out.push(
+                ...emitBlocks([child], ctx, {
+                  indentLeft: continuationIndent,
+                  blockquote: state.blockquote,
+                  footnote: state.footnote,
+                }),
+              );
             }
           }
         }
+        lastWasCodeBox = false;
         break;
       }
 
       case 'table': {
-        out.push(...emitTable(block, ctx));
+        out.push(...emitTable(block, ctx, state.indentLeft));
+        lastWasCodeBox = false;
         break;
       }
 
@@ -831,50 +1325,66 @@ function emitBlocks(
             text: '',
             thematicBreak: true,
             style: classes.Hr,
+            indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
           }),
         );
+        lastWasCodeBox = false;
         break;
       }
 
       case 'pagebreak': {
         out.push(new Paragraph({ children: [new PageBreak()] }));
+        lastWasCodeBox = false;
         break;
       }
 
       case 'htmlBlock': {
         if (!ctx.options.ignoreHtml) {
+          const cleanHtml = sanitizeXmlText(block.value);
           out.push(
             new Paragraph({
               style: classes.Html,
+              indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
               children: [
                 new TextRun({
-                  text: block.value,
-                  font: ctx.theme.codeFont || 'Courier New',
+                  text: cleanHtml,
+                  font: ctx.codeFont,
                   color: ctx.theme.html,
+                  rightToLeft: ctx.docRtl || hasRtlCharacters(cleanHtml) || undefined,
                 }),
               ],
             }),
           );
+          lastWasCodeBox = false;
         }
         break;
       }
 
       case 'details': {
+        const cleanSummary = sanitizeXmlText(block.summary);
         out.push(
           new Paragraph({
             style: classes.Paragraph,
             keepNext: true,
+            bidirectional: ctx.docRtl || undefined,
+            indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
             children: [
               new TextRun({ text: '▸ ', bold: true, color: ctx.theme.heading2 }),
-              new TextRun({ text: block.summary, bold: true }),
+              new TextRun({
+                text: cleanSummary,
+                bold: true,
+                rightToLeft: ctx.docRtl || hasRtlCharacters(cleanSummary) || undefined,
+              }),
             ],
           }),
         );
         out.push(
           ...emitBlocks(block.children, ctx, {
             styleOverride: classes.Blockquote,
+            indentLeft: state.indentLeft != null ? state.indentLeft + 360 : undefined,
           }),
         );
+        lastWasCodeBox = false;
         break;
       }
 
@@ -883,18 +1393,23 @@ function emitBlocks(
           out.push(
             new Paragraph({
               style: classes.DefinitionTerm,
-              children: emitInlines(item.term, ctx, { bold: true }),
+              bidirectional: ctx.docRtl || undefined,
+              indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
+              children: emitInlines(item.term, ctx, { bold: true, rtl: ctx.docRtl }),
             }),
           );
           for (const def of item.definitions) {
             out.push(
               new Paragraph({
                 style: classes.DefinitionDesc,
-                children: emitInlines(def, ctx, {}),
+                bidirectional: ctx.docRtl || undefined,
+                indent: state.indentLeft != null ? { left: state.indentLeft + 360 } : undefined,
+                children: emitInlines(def, ctx, { rtl: ctx.docRtl }),
               }),
             );
           }
         }
+        lastWasCodeBox = false;
         break;
       }
 
@@ -905,26 +1420,39 @@ function emitBlocks(
             new Paragraph({
               alignment: mapAlignment(ctx.theme.imageHorizontalAlign) ?? AlignmentType.CENTER,
               keepNext: true,
+              indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
               children: [imgRun],
             }),
           );
         }
-        const label =
-          block.figureNumber != null
-            ? `Figure ${block.figureNumber}: ${block.caption}`
-            : block.caption;
+        const captionChildren: ParagraphChild[] = [];
+        if (block.figureNumber != null) {
+          captionChildren.push(
+            new TextRun({ text: 'Figure ' }),
+            ...buildSeqFieldRuns('Figure', block.figureNumber),
+          );
+          if (block.caption) {
+            captionChildren.push(new TextRun({ text: `: ${sanitizeXmlText(block.caption)}` }));
+          }
+        } else {
+          captionChildren.push(new TextRun({ text: sanitizeXmlText(block.caption) }));
+        }
         out.push(
           new Paragraph({
             style: classes.Caption,
-            children: [new TextRun({ text: label })],
+            bidirectional: ctx.docRtl || undefined,
+            indent: state.indentLeft != null ? { left: state.indentLeft } : undefined,
+            children: captionChildren,
           }),
         );
+        lastWasCodeBox = false;
         break;
       }
 
       case 'landscapeSection': {
         // Handled at section splitting level; fallback emits inline if nested
         out.push(...emitBlocks(block.blocks, ctx, state));
+        lastWasCodeBox = false;
         break;
       }
 
@@ -937,65 +1465,189 @@ function emitBlocks(
 }
 
 // ============================================================
-// Headers, Footers, TOC, Frontmatter Cover Block, Multi-Section
+// Helpers: Custom List Starts, Placeholders, Headers/Footers, Sections
 // ============================================================
+
+function collectCustomListStartsFromBlocks(blocks: IrBlock[], out: Set<number>): void {
+  for (const b of blocks) {
+    if (b.type === 'list') {
+      if (b.ordered && typeof b.start === 'number' && b.start > 1) {
+        out.add(Math.floor(b.start));
+      }
+      for (const item of b.items) {
+        collectCustomListStartsFromBlocks(item.children, out);
+      }
+    } else if (b.type === 'blockquote' || b.type === 'alert' || b.type === 'details') {
+      collectCustomListStartsFromBlocks(b.children, out);
+    } else if (b.type === 'landscapeSection') {
+      collectCustomListStartsFromBlocks(b.blocks, out);
+    }
+  }
+}
+
+function collectCustomListStarts(ir: IrDocument): number[] {
+  const starts = new Set<number>();
+  collectCustomListStartsFromBlocks(ir.blocks, starts);
+  for (const fn of ir.footnotes) {
+    collectCustomListStartsFromBlocks(fn.blocks, starts);
+  }
+  return [...starts].sort((a, b) => a - b);
+}
+
+function renderHeaderFooterZone(
+  template: string,
+  frontmatter: IrFrontmatter,
+  size: number,
+  color: string,
+): ParagraphChild[] {
+  if (!template) return [];
+  const runs: ParagraphChild[] = [];
+  const parts = template.split(/(\{\{\s*(?:title|author|date|page|pages)\s*\}\})/gi);
+
+  for (const part of parts) {
+    if (!part) continue;
+    const match = part.match(/^\{\{\s*(title|author|date|page|pages)\s*\}\}$/i);
+    if (match) {
+      const key = match[1].toLowerCase();
+      if (key === 'page') {
+        runs.push(new TextRun({ children: [PageNumber.CURRENT], size, color }));
+      } else if (key === 'pages') {
+        runs.push(new TextRun({ children: [PageNumber.TOTAL_PAGES], size, color }));
+      } else {
+        const val =
+          key === 'title'
+            ? frontmatter.title
+            : key === 'author'
+              ? frontmatter.author
+              : frontmatter.date;
+        if (val) {
+          const clean = sanitizeXmlText(val);
+          runs.push(
+            new TextRun({
+              text: clean,
+              size,
+              color,
+              rightToLeft: hasRtlCharacters(clean) || undefined,
+            }),
+          );
+        }
+      }
+    } else {
+      const clean = sanitizeXmlText(part);
+      if (clean) {
+        runs.push(
+          new TextRun({
+            text: clean,
+            size,
+            color,
+            rightToLeft: hasRtlCharacters(clean) || undefined,
+          }),
+        );
+      }
+    }
+  }
+
+  return runs;
+}
+
+function buildPageNumberRuns(
+  mode: boolean | 'x-of-y' | 'x',
+  size: number,
+  color: string,
+): ParagraphChild[] {
+  if (!mode) return [];
+  if (mode === 'x') {
+    return [
+      new TextRun({ text: 'Page ', size, color }),
+      new TextRun({ children: [PageNumber.CURRENT], size, color }),
+    ];
+  }
+  return [
+    new TextRun({ text: 'Page ', size, color }),
+    new TextRun({ children: [PageNumber.CURRENT], size, color }),
+    new TextRun({ text: ' of ', size, color }),
+    new TextRun({ children: [PageNumber.TOTAL_PAGES], size, color }),
+  ];
+}
 
 function buildHeaderFooterParagraph(
   cfg: { left?: string; center?: string; right?: string; pageNumbers?: boolean | 'x-of-y' | 'x' },
   theme: IMarkdownTheme,
+  frontmatter: IrFrontmatter,
+  usableWidthTwips: number,
 ): Paragraph {
-  const children: ParagraphChild[] = [];
   const mutedColor = theme.blockquote || '666666';
   const size = Math.max(16, ((theme.bodySize ?? 12) - 2) * 2);
 
-  const parts: string[] = [];
-  if (cfg.left) parts.push(cfg.left);
-  if (cfg.center) parts.push(cfg.center);
-  if (cfg.right) parts.push(cfg.right);
-
-  if (parts.length > 0) {
-    children.push(
-      new TextRun({
-        text: parts.join('   ·   '),
-        size,
-        color: mutedColor,
-      }),
-    );
-  }
+  const leftRuns = cfg.left ? renderHeaderFooterZone(cfg.left, frontmatter, size, mutedColor) : [];
+  let centerRuns = cfg.center
+    ? renderHeaderFooterZone(cfg.center, frontmatter, size, mutedColor)
+    : [];
+  let rightRuns = cfg.right
+    ? renderHeaderFooterZone(cfg.right, frontmatter, size, mutedColor)
+    : [];
 
   if (cfg.pageNumbers) {
-    if (children.length > 0) {
-      children.push(new TextRun({ text: '   ·   ', size, color: mutedColor }));
-    }
-    if (cfg.pageNumbers === 'x') {
-      children.push(
-        new TextRun({ text: 'Page ', size, color: mutedColor }),
-        new TextRun({ children: [PageNumber.CURRENT], size, color: mutedColor }),
-      );
+    const pnRuns = buildPageNumberRuns(cfg.pageNumbers, size, mutedColor);
+    if (leftRuns.length === 0 && centerRuns.length === 0 && rightRuns.length === 0) {
+      centerRuns = pnRuns;
+    } else if (rightRuns.length === 0) {
+      rightRuns = pnRuns;
     } else {
-      children.push(
-        new TextRun({ text: 'Page ', size, color: mutedColor }),
-        new TextRun({ children: [PageNumber.CURRENT], size, color: mutedColor }),
-        new TextRun({ text: ' of ', size, color: mutedColor }),
-        new TextRun({ children: [PageNumber.TOTAL_PAGES], size, color: mutedColor }),
-      );
+      rightRuns = [...rightRuns, new TextRun({ text: '  ·  ', size, color: mutedColor }), ...pnRuns];
     }
   }
 
-  const alignment =
-    cfg.right && !cfg.left && !cfg.center
-      ? AlignmentType.RIGHT
-      : cfg.left && !cfg.center && !cfg.right && !cfg.pageNumbers
-        ? AlignmentType.LEFT
-        : AlignmentType.CENTER;
+  const activeZones =
+    (leftRuns.length > 0 ? 1 : 0) +
+    (centerRuns.length > 0 ? 1 : 0) +
+    (rightRuns.length > 0 ? 1 : 0);
 
-  return new Paragraph({ alignment, children });
+  if (activeZones === 0) {
+    return new Paragraph({ children: [] });
+  }
+
+  if (activeZones === 1) {
+    if (leftRuns.length > 0) {
+      return new Paragraph({ alignment: AlignmentType.LEFT, children: leftRuns });
+    }
+    if (rightRuns.length > 0) {
+      return new Paragraph({ alignment: AlignmentType.RIGHT, children: rightRuns });
+    }
+    return new Paragraph({ alignment: AlignmentType.CENTER, children: centerRuns });
+  }
+
+  // Multi-zone header/footer using native OOXML CENTER & RIGHT tab stops
+  const tabStops: NonNullable<IParagraphOptions['tabStops']> = [
+    ...(centerRuns.length > 0
+      ? [{ type: TabStopType.CENTER, position: Math.round(usableWidthTwips / 2) }]
+      : []),
+    ...(rightRuns.length > 0
+      ? [{ type: TabStopType.RIGHT, position: usableWidthTwips }]
+      : []),
+  ];
+
+  const children: ParagraphChild[] = [...leftRuns];
+  if (centerRuns.length > 0) {
+    children.push(new TextRun({ text: '\t' }), ...centerRuns);
+  }
+  if (rightRuns.length > 0) {
+    children.push(new TextRun({ text: '\t' }), ...rightRuns);
+  }
+
+  return new Paragraph({
+    alignment: AlignmentType.LEFT,
+    tabStops,
+    children,
+  });
 }
 
 function buildSectionProperties(
   theme: IMarkdownTheme,
   page?: PageSetupOptions,
   forceLandscape = false,
+  isFirstSection = true,
+  isMultiSection = false,
 ): ISectionOptions['properties'] {
   const effectivePage: PageSetupOptions | undefined = forceLandscape
     ? { ...page, orientation: 'landscape' }
@@ -1009,10 +1661,12 @@ function buildSectionProperties(
       effectivePage.width != null ||
       effectivePage.height != null);
 
-  const dims = hasExplicitPage ? resolvePageDimensionsTwips(effectivePage) : null;
+  const shouldEmitSize = hasExplicitPage || isMultiSection || forceLandscape;
+  const dims = shouldEmitSize ? resolvePageDimensionsTwips(effectivePage) : null;
   const hasPageObj = !!margins || !!dims;
+  const emitTitlePage = isFirstSection && !!(page?.differentFirstPage || page?.coverPage);
 
-  if (!hasPageObj && !page?.differentFirstPage) {
+  if (!hasPageObj && !emitTitlePage) {
     return undefined;
   }
 
@@ -1036,11 +1690,21 @@ function buildSectionProperties(
           },
         }
       : {}),
-    ...(page?.differentFirstPage ? { titlePage: true } : {}),
+    ...(emitTitlePage ? { titlePage: true } : {}),
   };
 }
 
-function buildHeadersAndFooters(theme: IMarkdownTheme, page?: PageSetupOptions) {
+function buildHeadersAndFooters(
+  theme: IMarkdownTheme,
+  frontmatter: IrFrontmatter,
+  page?: PageSetupOptions,
+  forceLandscape = false,
+  isFirstSection = true,
+) {
+  const sectionPage = forceLandscape ? { ...page, orientation: 'landscape' as const } : page;
+  const { usableWidthTwips } = getUsablePageDimensions(theme, sectionPage);
+  const hasFirstPageMode = isFirstSection && !!(page?.differentFirstPage || page?.coverPage);
+
   const defaultHeader = page?.header
     ? new Header({
         children: [
@@ -1052,28 +1716,44 @@ function buildHeadersAndFooters(theme: IMarkdownTheme, page?: PageSetupOptions) 
               pageNumbers: page.header.showPageNumbers ? 'x-of-y' : false,
             },
             theme,
+            frontmatter,
+            usableWidthTwips,
           ),
         ],
       })
     : undefined;
 
   const firstHeader =
-    page?.header && page.differentFirstPage && page.header.firstPage !== undefined
+    page?.header && hasFirstPageMode && (page.header.firstPage !== undefined || page.coverPage)
       ? new Header({
-          children: [buildHeaderFooterParagraph({ center: page.header.firstPage }, theme)],
+          children: [
+            buildHeaderFooterParagraph(
+              { center: page.header.firstPage ?? '' },
+              theme,
+              frontmatter,
+              usableWidthTwips,
+            ),
+          ],
         })
       : undefined;
 
   const defaultFooter = page?.footer
     ? new Footer({
-        children: [buildHeaderFooterParagraph(page.footer, theme)],
+        children: [buildHeaderFooterParagraph(page.footer, theme, frontmatter, usableWidthTwips)],
       })
     : undefined;
 
   const firstFooter =
-    page?.footer && page.differentFirstPage && page.footer.firstPage !== undefined
+    page?.footer && hasFirstPageMode && (page.footer.firstPage !== undefined || page.coverPage)
       ? new Footer({
-          children: [buildHeaderFooterParagraph({ center: page.footer.firstPage }, theme)],
+          children: [
+            buildHeaderFooterParagraph(
+              { center: page.footer.firstPage ?? '' },
+              theme,
+              frontmatter,
+              usableWidthTwips,
+            ),
+          ],
         })
       : undefined;
 
@@ -1107,6 +1787,7 @@ export function emitDocumentFromIr(
   customInlineRenderers: InternalEmitContext['customInlineRenderers'],
   docOverrides?: Omit<IPropertiesOptions, 'sections'>,
   diagramStore: Map<string, MarkdownImageItem | null> = new Map(),
+  onEmitWarning?: (warning: PaperMdWarning) => void,
 ): Document {
   // Merge frontmatter overrides with explicit options (explicit options take precedence)
   const effectivePreset = options.preset ?? ir.frontmatter.preset ?? 'default';
@@ -1114,10 +1795,23 @@ export function emitDocumentFromIr(
     { ...(ir.frontmatter.theme ?? {}), ...(options.theme ?? {}) },
     effectivePreset,
   );
-  const effectivePage: PageSetupOptions | undefined =
+  const rawPage: PageSetupOptions | undefined =
     ir.frontmatter.page || options.page
       ? { ...(ir.frontmatter.page ?? {}), ...(options.page ?? {}) }
       : undefined;
+
+  const hasCoverMeta = Boolean(
+    ir.frontmatter.title ||
+      ir.frontmatter.subtitle ||
+      ir.frontmatter.author ||
+      ir.frontmatter.date,
+  );
+  const renderCoverPage = Boolean(
+    (rawPage?.coverPage ?? ir.frontmatter.coverPage) && hasCoverMeta,
+  );
+  const effectivePage: PageSetupOptions | undefined = renderCoverPage
+    ? { ...(rawPage ?? {}), coverPage: true, differentFirstPage: true }
+    : rawPage;
 
   const tocRaw = options.toc ?? ir.frontmatter.toc;
   const tocOpts: TocOptions | null =
@@ -1137,11 +1831,22 @@ export function emitDocumentFromIr(
     '',
     options.lang ?? ir.frontmatter.lang ?? ir.detectedLang,
   );
+  const codeFont =
+    buildFontObject(
+      effectiveTheme.codeFont || 'Courier New',
+      effectiveTheme.csFont ?? scriptProfile.csFont,
+      effectiveTheme.eastAsiaFont ?? scriptProfile.eastAsiaFont,
+    ) || 'Courier New';
+
   const useEndnotes = options.footnoteMode === 'endnotes';
 
   const warn = (w: PaperMdWarning) => {
     ir.warnings.push(w);
-    options.onWarning?.(w);
+    if (onEmitWarning) {
+      onEmitWarning(w);
+    } else {
+      options.onWarning?.(w);
+    }
   };
 
   const ctx: InternalEmitContext = {
@@ -1149,6 +1854,8 @@ export function emitDocumentFromIr(
     options,
     theme: effectiveTheme,
     page: effectivePage,
+    scriptProfile,
+    codeFont,
     imageStore,
     diagramStore,
     listCounter: 0,
@@ -1160,54 +1867,185 @@ export function emitDocumentFromIr(
     warn,
   };
 
-  // Leading frontmatter title/subtitle/author/date header block
+  // Leading frontmatter cover page OR inline title/subtitle/author/date header block
   const leadingBlocks: FileChild[] = [];
-  if (ir.frontmatter.title) {
+  if (renderCoverPage) {
+    let appliedTopSpace = false;
+    if (ir.frontmatter.title) {
+      const cleanTitle = sanitizeXmlText(ir.frontmatter.title);
+      appliedTopSpace = true;
+      leadingBlocks.push(
+        new Paragraph({
+          heading: HeadingLevel.TITLE,
+          style: classes.Title,
+          spacing: { before: 2400, after: 240 },
+          bidirectional: ctx.docRtl || undefined,
+          children: [
+            new TextRun({
+              text: cleanTitle,
+              size: Math.max(52, (effectiveTheme.heading1Size ?? 24) * 2 + 8),
+              bold: true,
+              color: effectiveTheme.heading1,
+              rightToLeft: ctx.docRtl || hasRtlCharacters(cleanTitle) || undefined,
+            }),
+          ],
+        }),
+      );
+    }
+    if (ir.frontmatter.subtitle) {
+      const cleanSubtitle = sanitizeXmlText(ir.frontmatter.subtitle);
+      leadingBlocks.push(
+        new Paragraph({
+          style: classes.Subtitle,
+          spacing: { before: appliedTopSpace ? 80 : 2400, after: 320 },
+          bidirectional: ctx.docRtl || undefined,
+          children: [
+            new TextRun({
+              text: cleanSubtitle,
+              size: Math.max(28, (effectiveTheme.heading3Size ?? 14) * 2),
+              color: effectiveTheme.blockquote,
+              rightToLeft: ctx.docRtl || hasRtlCharacters(cleanSubtitle) || undefined,
+            }),
+          ],
+        }),
+      );
+      appliedTopSpace = true;
+    }
     leadingBlocks.push(
       new Paragraph({
-        heading: HeadingLevel.TITLE,
-        style: classes.Title,
-        bidirectional: ctx.docRtl || undefined,
-        children: [new TextRun({ text: ir.frontmatter.title })],
+        text: '',
+        thematicBreak: true,
+        style: classes.Hr,
+        spacing: { before: appliedTopSpace ? 240 : 2400, after: 360 },
       }),
     );
-  }
-  if (ir.frontmatter.subtitle) {
-    leadingBlocks.push(
-      new Paragraph({
-        style: classes.Subtitle,
-        bidirectional: ctx.docRtl || undefined,
-        children: [new TextRun({ text: ir.frontmatter.subtitle })],
-      }),
-    );
-  }
-  if (ir.frontmatter.author || ir.frontmatter.date) {
-    const metaLine = [ir.frontmatter.author, ir.frontmatter.date].filter(Boolean).join('  ·  ');
-    leadingBlocks.push(
-      new Paragraph({
-        style: classes.Paragraph,
-        spacing: { before: 40, after: 200 },
-        children: [
-          new TextRun({
-            text: metaLine,
-            color: effectiveTheme.blockquote,
-            size: Math.max(18, ((effectiveTheme.bodySize ?? 12) - 1) * 2),
-          }),
-        ],
-      }),
-    );
+    if (ir.frontmatter.author) {
+      const cleanAuthor = sanitizeXmlText(ir.frontmatter.author);
+      leadingBlocks.push(
+        new Paragraph({
+          style: classes.Paragraph,
+          spacing: { before: 120, after: 80 },
+          bidirectional: ctx.docRtl || undefined,
+          children: [
+            new TextRun({
+              text: cleanAuthor,
+              bold: true,
+              size: Math.max(22, (effectiveTheme.bodySize ?? 12) * 2),
+              rightToLeft: ctx.docRtl || hasRtlCharacters(cleanAuthor) || undefined,
+            }),
+          ],
+        }),
+      );
+    }
+    if (ir.frontmatter.date) {
+      const cleanDate = sanitizeXmlText(ir.frontmatter.date);
+      leadingBlocks.push(
+        new Paragraph({
+          style: classes.Paragraph,
+          spacing: { before: 40, after: 160 },
+          bidirectional: ctx.docRtl || undefined,
+          children: [
+            new TextRun({
+              text: cleanDate,
+              color: effectiveTheme.blockquote,
+              size: Math.max(20, ((effectiveTheme.bodySize ?? 12) - 1) * 2),
+              rightToLeft: ctx.docRtl || hasRtlCharacters(cleanDate) || undefined,
+            }),
+          ],
+        }),
+      );
+    }
+    if (ir.frontmatter.description) {
+      const cleanDesc = sanitizeXmlText(ir.frontmatter.description);
+      leadingBlocks.push(
+        new Paragraph({
+          style: classes.Paragraph,
+          spacing: { before: 240, after: 240 },
+          bidirectional: ctx.docRtl || undefined,
+          children: [
+            new TextRun({
+              text: cleanDesc,
+              italics: true,
+              color: effectiveTheme.blockquote,
+              size: Math.max(20, ((effectiveTheme.bodySize ?? 12) - 1) * 2),
+              rightToLeft: ctx.docRtl || hasRtlCharacters(cleanDesc) || undefined,
+            }),
+          ],
+        }),
+      );
+    }
+    leadingBlocks.push(new Paragraph({ children: [new PageBreak()] }));
+  } else {
+    if (ir.frontmatter.title) {
+      const cleanTitle = sanitizeXmlText(ir.frontmatter.title);
+      leadingBlocks.push(
+        new Paragraph({
+          heading: HeadingLevel.TITLE,
+          style: classes.Title,
+          bidirectional: ctx.docRtl || undefined,
+          children: [
+            new TextRun({
+              text: cleanTitle,
+              rightToLeft: ctx.docRtl || hasRtlCharacters(cleanTitle) || undefined,
+            }),
+          ],
+        }),
+      );
+    }
+    if (ir.frontmatter.subtitle) {
+      const cleanSubtitle = sanitizeXmlText(ir.frontmatter.subtitle);
+      leadingBlocks.push(
+        new Paragraph({
+          style: classes.Subtitle,
+          bidirectional: ctx.docRtl || undefined,
+          children: [
+            new TextRun({
+              text: cleanSubtitle,
+              rightToLeft: ctx.docRtl || hasRtlCharacters(cleanSubtitle) || undefined,
+            }),
+          ],
+        }),
+      );
+    }
+    if (ir.frontmatter.author || ir.frontmatter.date) {
+      const metaLine = sanitizeXmlText(
+        [ir.frontmatter.author, ir.frontmatter.date].filter(Boolean).join('  ·  '),
+      );
+      leadingBlocks.push(
+        new Paragraph({
+          style: classes.Paragraph,
+          spacing: { before: 40, after: 200 },
+          bidirectional: ctx.docRtl || undefined,
+          children: [
+            new TextRun({
+              text: metaLine,
+              color: effectiveTheme.blockquote,
+              size: Math.max(18, ((effectiveTheme.bodySize ?? 12) - 1) * 2),
+              rightToLeft: ctx.docRtl || hasRtlCharacters(metaLine) || undefined,
+            }),
+          ],
+        }),
+      );
+    }
   }
 
   // Native Word TOC field
   if (tocOpts?.enabled) {
     const depth = Math.min(6, Math.max(1, tocOpts.maxDepth ?? 3));
+    const tocTitle = sanitizeXmlText(tocOpts.title ?? 'Table of Contents');
     leadingBlocks.push(
       new Paragraph({
         heading: HeadingLevel.HEADING_1,
         style: classes.Heading1,
-        children: [new TextRun({ text: tocOpts.title ?? 'Table of Contents' })],
+        bidirectional: ctx.docRtl || undefined,
+        children: [
+          new TextRun({
+            text: tocTitle,
+            rightToLeft: ctx.docRtl || hasRtlCharacters(tocTitle) || undefined,
+          }),
+        ],
       }),
-      new TableOfContents(tocOpts.title ?? 'Table of Contents', {
+      new TableOfContents(tocTitle, {
         hyperlink: true,
         headingStyleRange: `1-${depth}`,
       }),
@@ -1277,27 +2115,47 @@ export function emitDocumentFromIr(
           footnote: true,
           styleOverride: classes.Footnote,
         });
-        const paras = rendered.filter((c): c is Paragraph => c instanceof Paragraph);
+        const fnNodes = rendered.filter(
+          (c): c is Paragraph | Table => c instanceof Paragraph || c instanceof Table,
+        );
+        // Ensure every footnote has at least one Paragraph and ends with a Paragraph
+        if (fnNodes.length === 0 || fnNodes[fnNodes.length - 1] instanceof Table) {
+          fnNodes.push(new Paragraph({ style: classes.Footnote, text: '' }));
+        }
         footnotesMap[String(fn.id)] = {
-          children: paras.length > 0 ? paras : [new Paragraph({ text: '' })],
+          children: fnNodes as Paragraph[],
         };
       }
     }
   }
 
-  const { headers, footers } = buildHeadersAndFooters(effectiveTheme, effectivePage);
+  const isMultiSection = segments.length > 1;
 
   const sections: ISectionOptions[] = segments.map((seg, idx) => {
+    const isFirstSection = idx === 0;
     const children: FileChild[] = [];
-    if (idx === 0 && leadingBlocks.length > 0) {
+    if (isFirstSection && leadingBlocks.length > 0) {
       children.push(...leadingBlocks);
     }
     children.push(...emitBlocks(seg.blocks, ctx, {}));
     if (idx === segments.length - 1 && trailingEndnotes.length > 0) {
       children.push(...trailingEndnotes);
     }
+    const { headers, footers } = buildHeadersAndFooters(
+      effectiveTheme,
+      ir.frontmatter,
+      effectivePage,
+      seg.landscape,
+      isFirstSection,
+    );
     return {
-      properties: buildSectionProperties(effectiveTheme, effectivePage, seg.landscape),
+      properties: buildSectionProperties(
+        effectiveTheme,
+        effectivePage,
+        seg.landscape,
+        isFirstSection,
+        isMultiSection,
+      ),
       headers,
       footers,
       children,
@@ -1305,15 +2163,21 @@ export function emitDocumentFromIr(
   });
 
   const mergedDocProps: Omit<IPropertiesOptions, 'sections'> = {
-    title: ir.frontmatter.title,
-    creator: ir.frontmatter.author,
-    description: ir.frontmatter.description,
+    title: ir.frontmatter.title ? sanitizeXmlText(ir.frontmatter.title) : undefined,
+    creator: ir.frontmatter.author ? sanitizeXmlText(ir.frontmatter.author) : undefined,
+    description: ir.frontmatter.description
+      ? sanitizeXmlText(ir.frontmatter.description)
+      : undefined,
+    subject: ir.frontmatter.subject ? sanitizeXmlText(ir.frontmatter.subject) : undefined,
+    keywords: ir.frontmatter.keywords ? sanitizeXmlText(ir.frontmatter.keywords) : undefined,
     ...options.document,
     ...docOverrides,
   };
 
+  const customStarts = collectCustomListStarts(ir);
+
   return new Document({
-    numbering: createNumberingConfig(),
+    numbering: createNumberingConfig(customStarts),
     styles: createDocumentStyle({
       theme: effectiveTheme,
       preset: effectivePreset,
